@@ -5,10 +5,16 @@
     "version": "0.4.3",
     "default_locale": "en",
     "icons": {
-        "128": "/images/icon128.png"
+        "16": "/images/brand-icon-16.png",
+        "48": "/images/brand-icon-48.png",
+        "128": "/images/brand-icon-128.png"
     },
     "action": {
-        "default_icon": "/images/icon.png",
+        "default_icon": {
+            "16": "/images/brand-icon-16.png",
+            "48": "/images/brand-icon-48.png",
+            "128": "/images/brand-icon-128.png"
+        },
         "default_popup": "index.html"
     },
     "permissions": [

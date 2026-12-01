@@ -30,6 +30,7 @@ export const el = {
   showCookiesButton: byId('showCookies'),
   continuousSyncInput: byId('continuous-sync'),
   autostartInput: byId('autostart'),
+  fastAddInput: byId('fast-add'),
   watchAutoQueueInput: byId('watch-auto-queue'),
   likeAutoQueueInput: byId('like-auto-queue'),
   downloadsList: byId('downloads-list'),

@@ -26,6 +26,7 @@ export function createRoundedDownloadButton(videoId, options = {}) {
     iconSize = 16,
     ghostReveal = false,
     asButton = false,
+    deferStateRefresh = false,
   } = options;
 
   let dlButton = document.createElement(asButton ? 'button' : 'a');
@@ -58,7 +59,11 @@ export function createRoundedDownloadButton(videoId, options = {}) {
   });
 
   captureDownloadButtonPointerEvents(dlButton);
-  refreshVideoButtonState(dlButton);
+  if (deferStateRefresh) {
+    dlButton.isChecked = false;
+  } else {
+    refreshVideoButtonState(dlButton);
+  }
   return dlButton;
 }
 
@@ -84,6 +89,10 @@ export function buildVideoButton(videoId, titleContainer, variant = 'default') {
         variant === 'playlist-menu-below' ||
         variant === 'shorts-grid',
       asButton: variant === 'thumbnail-hover-actions' || variant === 'shorts-grid',
+      deferStateRefresh:
+        variant === 'lockup-menu-below' ||
+        variant === 'playlist-menu-below' ||
+        variant === 'shorts-grid',
     });
     roundedButton.classList.add(`ta-variant-${variant}`);
     return roundedButton;

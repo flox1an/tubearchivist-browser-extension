@@ -55,6 +55,7 @@ A green checkmark will appear next to the *Save* button if your connection is wo
 - **Copy Now**: Copy the cookie now to TA.
 - **Show Cookie**: Show the cookie on click, for copy paste. 
 - **Autostart**: Autostart and prioritize videos send from this extension.
+- **Fast Add**: Queue videos faster with less metadata extracted during adding.
 - **Auto Queue Watched Videos**: On YouTube `/watch` and `/shorts/` pages, queue the current video once watched time reaches `min(max(20% of duration, 60s), 10m)`. Videos shorter than 60 seconds use an 80% watched threshold instead. Large seek jumps and ad playback are not counted.
 - **Auto Queue Liked Videos**: On YouTube `/watch` and `/shorts/` pages, queue the current horizontal or vertical video when you press Like. The video is checked against Tube Archivist first so existing entries are not queued again.
 

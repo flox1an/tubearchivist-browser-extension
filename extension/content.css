@@ -1,14 +1,13 @@
 /* TubeArchivist Injected Styling */
 
 :root {
-  /* Default TubeArchivist styles, fallback to YouTube colors if present */
-  --ta-btn-bg: rgba(3, 21, 33, 0.82);
-  --ta-btn-hover-bg: rgba(39, 82, 105, 0.98);
-  --ta-btn-border: rgba(151, 212, 200, 0.26);
-  --ta-btn-divider: rgba(151, 212, 200, 0.2);
-  --ta-btn-fg: #ecfff9;
-  --ta-btn-hover-fg: #52e0bf;
-  --ta-btn-error: #ff8f83;
+  --ta-btn-bg: rgba(17, 21, 30, 0.94);
+  --ta-btn-hover-bg: #212737;
+  --ta-btn-border: #3a4460;
+  --ta-btn-divider: #3a4460;
+  --ta-btn-fg: #e9ebf1;
+  --ta-btn-hover-fg: #ffc53d;
+  --ta-btn-error: #ff6b6b;
 }
 
 /* Base button class */
@@ -36,12 +35,17 @@
 
 .ta-button span {
   display: flex;
-  filter: invert();
-  transition: filter 0.2s ease;
+  color: #ffc53d;
 }
 
-.ta-button:hover span {
-  filter: invert(84%) sepia(47%) saturate(541%) hue-rotate(108deg) brightness(95%) contrast(86%);
+.ta-button span svg,
+.ta-shorts-button-icon svg {
+  fill: currentColor;
+}
+
+.ta-button:hover span,
+.ta-shorts-button:hover .ta-shorts-button-icon {
+  color: #ffd36b;
 }
 
 /* Rounded design */
@@ -101,6 +105,11 @@
   top: 8px;
   right: 8px;
   z-index: 2018;
+}
+
+.ta-shorts-preview-button {
+  z-index: 2147483647;
+  pointer-events: auto;
 }
 
 /* Channel button layouts */
@@ -173,7 +182,7 @@
   justify-content: center;
   flex: 0 0 14px;
   overflow: hidden;
-  color: inherit;
+  color: #ffc53d;
 }
 
 .ta-channel-download-icon-wrap svg {
@@ -217,18 +226,16 @@
 }
 
 .ta-shorts-button-icon {
-  filter: invert();
+  color: #ffc53d;
   width: 24px;
   height: 24px;
   display: flex;
 }
 
 /* States */
-[data-ta-state="error"] span,
-[data-ta-state="error"] {
+[data-ta-state="error"] span {
   color: var(--ta-btn-error) !important;
-  filter: invert(19%) sepia(93%) saturate(7472%) hue-rotate(359deg) brightness(105%) contrast(113%) !important;
-  opacity: 1 !important;
+  fill: currentColor;
 }
 
 .ta-button-ghost-reveal.ta-visible {

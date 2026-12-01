@@ -11,11 +11,10 @@
     <div class="container">
         <header class="app-header">
             <a href="#" id="ta-url" class="brand" target="_blank" rel="noreferrer">
-                <img src="/images/logo.png" alt="TubeArchivist logo">
-                <div class="brand-copy">
-                    <span class="eyebrow">Browser Companion</span>
-                    <strong>TubeArchivist</strong>
-                </div>
+                <span class="brand-mark" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor"></path></svg>
+                </span>
+                <span class="brand-name">Tube<b>Archivist</b></span>
             </a>
             <span id="extension-version" class="version">v0.0.0</span>
         </header>
@@ -115,6 +114,13 @@
                                 <p>Start downloads immediately when the extension sends them.</p>
                             </div>
                             <input type="checkbox" id="autostart" name="autostart">
+                        </label>
+                        <label class="toggle-row" for="fast-add">
+                            <div>
+                                <strong>Fast add</strong>
+                                <p>Queue videos faster with less metadata extracted during adding.</p>
+                            </div>
+                            <input type="checkbox" id="fast-add" name="fast-add">
                         </label>
                     </div>
                 </section>

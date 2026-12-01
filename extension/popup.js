@@ -35,6 +35,7 @@ const {
   showCookiesButton,
   continuousSyncInput,
   autostartInput,
+  fastAddInput,
   watchAutoQueueInput,
   likeAutoQueueInput,
   downloadsList,
@@ -507,6 +508,7 @@ bindStoredCheckbox(continuousSyncInput, 'continuousSync', checked => ({
   checked,
 }));
 bindStoredCheckbox(autostartInput, 'autostart');
+bindStoredCheckbox(fastAddInput, 'fastAdd');
 bindStoredCheckbox(watchAutoQueueInput, 'watchAutoQueue');
 bindStoredCheckbox(likeAutoQueueInput, 'likeAutoQueue');
 
@@ -819,6 +821,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
   browserType.storage.local.get('autostart', function (result) {
     hydrateStoredCheckbox(result, 'autostart', autostartInput, 'autostart not set');
+  });
+  browserType.storage.local.get('fastAdd', function (result) {
+    hydrateStoredCheckbox(result, 'fastAdd', fastAddInput, 'fast add not set');
   });
   browserType.storage.local.get('watchAutoQueue', function (result) {
     hydrateStoredCheckbox(

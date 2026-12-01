@@ -286,11 +286,12 @@ async function download(url) {
   // Clear any cached non-existence for this video ID
   videoExistsCache.delete(url);
 
-  let apiURL = 'api/download/';
-  let autostart = await browserType.storage.local.get('autostart');
-  if (Object.keys(autostart).length > 0 && autostart.autostart.checked) {
-    apiURL += '?autostart=true';
-  }
+  let options = await browserType.storage.local.get(['autostart', 'fastAdd']);
+  let params = new URLSearchParams();
+  if (options.autostart?.checked) params.set('autostart', 'true');
+  if (options.fastAdd?.checked) params.set('flat', 'true');
+  let query = params.toString();
+  let apiURL = `api/download/${query ? `?${query}` : ''}`;
   return await sendData(
     apiURL,
     {
