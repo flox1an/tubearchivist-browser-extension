@@ -6,3 +6,9 @@ release/*
 
 # JavaScript stuff
 node_modules
+
+# macOS Finder metadata
+.DS_Store
+
+# Local agent/tool configuration
+.antigravitycli/

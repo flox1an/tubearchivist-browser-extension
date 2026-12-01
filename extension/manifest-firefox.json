@@ -1,27 +1,42 @@
 {
-    "manifest_version": 2,
+    "manifest_version": 3,
     "name": "TubeArchivist Companion",
     "description": "Interact with your selfhosted TA server.",
-    "version": "0.4.2",
+    "version": "0.5.1",
+    "default_locale": "en",
     "icons": {
-        "128": "/images/icon128.png"
+        "16": "/images/brand-icon-16.png",
+        "48": "/images/brand-icon-48.png",
+        "128": "/images/brand-icon-128.png"
     },
-    "browser_action": {
-        "default_icon": "/images/icon.png",
+    "action": {
+        "default_icon": {
+            "16": "/images/brand-icon-16.png",
+            "48": "/images/brand-icon-48.png",
+            "128": "/images/brand-icon-128.png"
+        },
         "default_popup": "index.html"
     },
     "permissions": [
         "storage",
-        "cookies",
-        "https://*.youtube.com/*"
+        "cookies"
+    ],
+    "host_permissions": [
+        "https://*.youtube.com/*",
+        "http://*/*",
+        "https://*/*"
     ],
     "content_scripts": [
         {
             "matches": ["https://www.youtube.com/*"],
+            "css": ["content.css"],
             "js": ["script.js"]
         }
     ],
+    "content_security_policy": {
+        "extension_pages": "script-src 'self'"
+    },
     "background": {
-        "scripts": ["background.js"]
+        "service_worker": "background.js"
     }
 }
