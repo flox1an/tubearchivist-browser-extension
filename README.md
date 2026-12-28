@@ -86,7 +86,7 @@ Note:
 ## Roadmap
 Join us on [Discord](https://www.tubearchivist.com/discord) and help us improve and extend this project. This is a list of planned features, in no particular order:
 - [ ] Implement download/subscribe button for playlists
-- [ ] Add download buttons to the `/shorts/` pages
+- [X] Add download buttons to the `/shorts/` pages
 - [X] Get download and subscribe status from TA to show on the injected buttons
 - [X] Implement download button for videos on the YouTube homepage over inline preview
 - [X] Implement download button for videos on playlist
@@ -94,7 +94,11 @@ Join us on [Discord](https://www.tubearchivist.com/discord) and help us improve 
 - [X] Dynamically inject buttons with mutation observer
 
 ## Making changes to the JavaScript
-The JavaScript does not require any build step; you just edit the files directly. However, there is config for eslint and prettier (a linter and formatter respectively); their use is recommended but not required. To use them, install `node`, run `npm i` from the root directory of this repository to install dependencies, then run `npm run lint` and `npm run format` to run eslint and prettier respectively.
+Install `node` 24 or newer and run `npm ci` from the root directory of this repository.
+
+- The content script lives in `src/` and is bundled into `extension/script.js`. Never edit that file directly, run `npm run build` (or `npm run dev` to rebuild on change) and commit the result.
+- `extension/background.js` and `extension/popup.js` are loaded as they are and don't need a build.
+- `npm test` runs the tests, `npm run lint` and `npm run format` run eslint and prettier. All of them are checked in CI.
 
 ## Updating Artwork
 Google listing is *very* picky. Screenshots need to be exactly **1280x800** in resolution and need to be in *jpg* or *png* without alpha channel.

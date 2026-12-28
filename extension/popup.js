@@ -717,7 +717,7 @@ async function pingBackend() {
     error => {
       handleError(error);
       return false;
-    }
+    },
   );
 }
 
@@ -816,7 +816,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       result,
       'continuousSync',
       continuousSyncInput,
-      'continuous cookie sync not set'
+      'continuous cookie sync not set',
     );
   });
   browserType.storage.local.get('autostart', function (result) {
@@ -830,7 +830,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       result,
       'watchAutoQueue',
       watchAutoQueueInput,
-      'watch auto queue not set'
+      'watch auto queue not set',
     );
   });
   browserType.storage.local.get('likeAutoQueue', function (result) {

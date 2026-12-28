@@ -46,7 +46,7 @@ export function getWatchAutoQueueTargetSeconds(duration) {
 
   return Math.min(
     Math.max(duration * watchAutoQueueRatioThreshold, watchAutoQueueMinSeconds),
-    watchAutoQueueMaxSeconds
+    watchAutoQueueMaxSeconds,
   );
 }
 

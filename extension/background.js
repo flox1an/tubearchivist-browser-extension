@@ -22,50 +22,51 @@ function getBrowser() {
   }
 }
 
-// send get request to API backend
-async function sendGet(path) {
-  let access = await getAccess();
-  const url = `${access.url}:${access.port}/${path}`;
-  console.log('GET: ' + url);
+// error response from the TA API, keeps the HTTP status for callers
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
 
-  const rawResponse = await fetch(url, {
-    method: 'GET',
+// send request to API backend, throws on connection and HTTP errors
+async function sendRequest(path, method, payload) {
+  const access = await getAccess();
+  if (!access?.url) throw new Error('No connection configured');
+
+  const url = `${access.url}:${access.port}/${path}`;
+  console.log(`${method}: ${url}`);
+
+  const options = {
+    method,
     credentials: 'omit',
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
       Authorization: 'Token ' + access.apiKey,
     },
-  });
+  };
+  if (payload !== undefined) options.body = JSON.stringify(payload);
 
-  const content = await rawResponse.json();
-  return content;
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    // error body is not guaranteed to be JSON, e.g. from a reverse proxy
+    const content = await response.json().catch(() => null);
+    const message = content?.detail || content?.error || `Request failed (${response.status})`;
+    throw new ApiError(message, response.status);
+  }
+
+  return await response.json();
 }
 
-// send post/put request to API backend
-async function sendData(path, payload, method) {
-  let access = await getAccess();
-  const url = `${access.url}:${access.port}/${path}`;
-  console.log(`${method}: ${url}`);
-  if (!path.endsWith('cookie/')) console.log(`${method}: ${JSON.stringify(payload)}`);
+async function sendGet(path) {
+  return await sendRequest(path, 'GET');
+}
 
-  try {
-    const rawResponse = await fetch(url, {
-      method: method,
-      credentials: 'omit',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        Authorization: 'Token ' + access.apiKey,
-      },
-      body: JSON.stringify(payload),
-    });
-    const content = await rawResponse.json();
-    return content;
-  } catch (e) {
-    console.error(e);
-    return null;
-  }
+async function sendData(path, payload, method) {
+  return await sendRequest(path, method, payload);
 }
 
 // read access details from storage.local
@@ -95,7 +96,7 @@ async function getArchiveVideosPage(
   query = '',
   sort = 'downloaded',
   order = 'desc',
-  videoType = ''
+  videoType = '',
 ) {
   const sortField = sort === 'published' ? 'published' : 'downloaded';
   const sortOrder = order === 'asc' ? 'asc' : 'desc';
@@ -302,7 +303,7 @@ async function download(url) {
         },
       ],
     },
-    'POST'
+    'POST',
   );
 }
 
@@ -317,8 +318,18 @@ async function subscribe(url, subscribed) {
         },
       ],
     },
-    'POST'
+    'POST',
   );
+}
+
+// resolve to false if TA doesn't know the item, any other error is thrown
+async function getOrNotFound(path) {
+  try {
+    return await sendGet(path);
+  } catch (e) {
+    if (e?.status === 404) return false;
+    throw e;
+  }
 }
 
 async function videoExists(id) {
@@ -339,11 +350,10 @@ async function videoExists(id) {
   const promise = (async () => {
     try {
       const path = `api/video/${id}/`;
-      let response = await sendGet(path);
       let value = false;
       let ttl = 2 * 60 * 1000; // Negative TTL: 2 minutes if it doesn't exist
 
-      if (response && !response.error) {
+      if (await getOrNotFound(path)) {
         let access = await getAccess();
         value = new URL(`video/${id}/`, `${access.url}:${access.port}/`).href;
         ttl = 24 * 60 * 60 * 1000; // Positive TTL: 24 hours if it exists
@@ -361,12 +371,7 @@ async function videoExists(id) {
 }
 
 async function getChannel(channelHandle) {
-  const path = `api/channel/search/?q=${channelHandle}`;
-  try {
-    return await sendGet(path);
-  } catch {
-    return false;
-  }
+  return await getOrNotFound(`api/channel/search/?q=${channelHandle}`);
 }
 
 async function cookieStr(cookieLines) {
@@ -394,8 +399,9 @@ function buildCookieLine(cookie) {
   ].join('\t');
 }
 
+const acceptableDomains = ['.youtube.com', 'youtube.com', 'www.youtube.com'];
+
 async function getCookieLines() {
-  const acceptableDomains = ['.youtube.com', 'youtube.com', 'www.youtube.com'];
   let cookieStores = await browserType.cookies.getAllCookieStores();
   let cookieLines = [
     '# Netscape HTTP Cookie File',
@@ -426,8 +432,11 @@ async function sendCookies() {
   return response;
 }
 
+const cookieSyncIntervalMs = 10000;
+
 let listenerEnabled = false;
 let isThrottled = false;
+let syncPending = false;
 
 async function handleContinuousCookie(checked) {
   listenerEnabled = checked === true;
@@ -435,29 +444,45 @@ async function handleContinuousCookie(checked) {
 }
 
 async function onCookieChange(changeInfo) {
-  let continuousSync = listenerEnabled;
+  // host permissions cover all sites, so this fires for every cookie in the browser
+  if (!acceptableDomains.includes(changeInfo?.cookie?.domain)) return;
 
-  if (!continuousSync) {
+  if (!listenerEnabled) {
     let data = await browserType.storage.local.get('continuousSync');
-    continuousSync = data?.continuousSync?.checked === true;
-    listenerEnabled = continuousSync;
+    listenerEnabled = data?.continuousSync?.checked === true;
   }
+  if (!listenerEnabled) return;
 
-  if (!continuousSync) {
+  if (isThrottled) {
+    syncPending = true;
     return;
   }
 
-  if (!isThrottled) {
-    isThrottled = true;
+  await syncCookiesThrottled();
+}
 
-    console.log('Cookie event detected:', changeInfo);
+// sync now, changes during the throttle window are sent once it is over
+async function syncCookiesThrottled() {
+  isThrottled = true;
+  syncPending = false;
 
+  try {
     await sendCookies();
-
+  } catch (e) {
+    console.error('cookie sync failed', e);
+  } finally {
     setTimeout(() => {
       isThrottled = false;
-    }, 10000);
+      if (syncPending && listenerEnabled) syncCookiesThrottled();
+    }, cookieSyncIntervalMs);
   }
+}
+
+// cached lookups belong to the previously configured server
+function onStorageChange(changes, areaName) {
+  if (areaName !== 'local' || !changes.access) return;
+  videoExistsCache.clear();
+  thumbnailResizedCache.clear();
 }
 
 /*
@@ -509,7 +534,7 @@ function handleMessage(request, sender, sendResponse) {
           request.query || '',
           request.sort || 'downloaded',
           request.order || 'desc',
-          request.videoType || ''
+          request.videoType || '',
         );
       }
       case 'getDownloadHistStats': {
@@ -532,6 +557,7 @@ function handleMessage(request, sender, sendResponse) {
       }
       case 'unsubscribe': {
         let channel = await getChannel(request.url);
+        if (!channel?.channel_id) throw new Error('Channel not found');
         return await subscribe(channel.channel_id, false);
       }
       case 'videoExists': {
@@ -551,8 +577,8 @@ function handleMessage(request, sender, sendResponse) {
     .catch(e => {
       console.log(e);
       let message = e?.message ?? e;
-      if (message === 'Failed to fetch') {
-        // chrome's error message for failed `fetch` is not very user-friendly
+      if (message === 'Failed to fetch' || message?.startsWith?.('NetworkError')) {
+        // error messages of chrome and firefox for failed `fetch` are not very user-friendly
         message = 'Could not connect to server';
       }
       sendResponse({ success: false, value: message });
@@ -562,3 +588,4 @@ function handleMessage(request, sender, sendResponse) {
 
 browserType.runtime.onMessage.addListener(handleMessage);
 browserType.cookies.onChanged.addListener(onCookieChange);
+browserType.storage.onChanged.addListener(onStorageChange);

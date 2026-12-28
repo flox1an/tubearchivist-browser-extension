@@ -5,10 +5,14 @@ import {
   getCurrentPlaybackContainer,
   getCurrentPlaybackVideoId,
   getElementViewportIntersectionArea,
-  parseShortsVideoIdFromHref,
 } from './dom-helpers.js';
 import { shortsLinkSelector } from '../common/selectors.js';
+import { parseShortsVideoId } from '../common/video-url.js';
 import { maybeAutoQueueVideo, logWatchProgress } from './watch-progress.js';
+
+// dislike button and likes on comments
+const notVideoLikeSelector =
+  'dislike-button-view-model, ytd-comments, ytd-comment-view-model, ytd-comment-engagement-bar';
 
 export let likeAutoQueueEnabled = false;
 export let likeQueueState = null;
@@ -46,13 +50,14 @@ export function getLikeButtons() {
         'toggle-button-view-model button[aria-pressed]',
         'like-button-view-model button',
         'segmented-like-dislike-button-view-model button',
-      ].join(', ')
+      ].join(', '),
     ),
   ];
 }
 
 export function isLikeButton(button) {
   if (!button) return false;
+  if (button.closest(notVideoLikeSelector)) return false;
   let label = [
     button.getAttribute('aria-label'),
     button.getAttribute('title'),
@@ -63,6 +68,7 @@ export function isLikeButton(button) {
     .join(' ')
     .toLowerCase();
 
+  if (/dislike|mag ich nicht|gefällt mir nicht/.test(label)) return false;
   return label.includes('like') || label.includes('mag ich') || label.includes('gefällt');
 }
 
@@ -70,7 +76,7 @@ export function getCurrentLikeButton() {
   let playbackContainer = getCurrentPlaybackContainer();
   if (playbackContainer) {
     let buttonInPlaybackContainer = [...playbackContainer.querySelectorAll('button')].find(button =>
-      isLikeButton(button)
+      isLikeButton(button),
     );
     if (buttonInPlaybackContainer) return buttonInPlaybackContainer;
   }
@@ -80,8 +86,8 @@ export function getCurrentLikeButton() {
     let matchingShortsContainer = [...document.querySelectorAll('ytd-reel-video-renderer')].find(
       container => {
         let link = container.querySelector(shortsLinkSelector);
-        return parseShortsVideoIdFromHref(link?.getAttribute('href')) === videoId;
-      }
+        return parseShortsVideoId(link?.getAttribute('href')) === videoId;
+      },
     );
     let buttonInMatchingShortsContainer = [
       ...(matchingShortsContainer?.querySelectorAll('button') || []),

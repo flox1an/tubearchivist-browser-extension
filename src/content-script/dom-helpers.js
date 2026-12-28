@@ -1,17 +1,7 @@
 'use strict';
 
 import { shortsLinkSelector, shortsVideoContainerSelector } from '../common/selectors.js';
-
-export function parseShortsVideoIdFromHref(href) {
-  if (!href) return null;
-  try {
-    const url = new URL(href, window.location.href);
-    if (!url.pathname.startsWith('/shorts/')) return null;
-    return url.pathname.split('/')[2] || null;
-  } catch {
-    return null;
-  }
-}
+import { parseShortsVideoId } from '../common/video-url.js';
 
 export function getElementViewportIntersectionArea(element) {
   if (!element) return 0;
@@ -29,14 +19,14 @@ export function getVideoIdFromShortsContext(element) {
     let directLink = container.matches(shortsLinkSelector)
       ? container
       : container.querySelector(shortsLinkSelector);
-    let videoId = parseShortsVideoIdFromHref(directLink?.getAttribute('href'));
+    let videoId = parseShortsVideoId(directLink?.getAttribute('href'));
     if (videoId) return videoId;
 
     container = container.parentElement?.closest(shortsVideoContainerSelector) || null;
   }
 
   let nearbyLink = element.closest(shortsLinkSelector);
-  return parseShortsVideoIdFromHref(nearbyLink?.getAttribute('href'));
+  return parseShortsVideoId(nearbyLink?.getAttribute('href'));
 }
 
 export function getShortsVideoIdFromViewport() {
@@ -61,7 +51,7 @@ export function getShortsVideoIdFromVisibleLinks() {
   let bestArea = 0;
 
   for (let link of document.querySelectorAll(shortsLinkSelector)) {
-    let videoId = parseShortsVideoIdFromHref(link.getAttribute('href'));
+    let videoId = parseShortsVideoId(link.getAttribute('href'));
     if (!videoId) continue;
 
     let area = getElementViewportIntersectionArea(link);

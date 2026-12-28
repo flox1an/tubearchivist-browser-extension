@@ -59,6 +59,7 @@ function create_release {
 }
 
 
+npm run build
 create_zip
 create_release
 

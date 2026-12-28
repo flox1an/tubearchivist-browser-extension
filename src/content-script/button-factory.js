@@ -1,7 +1,7 @@
 'use strict';
 
 import { downloadIcon, checkmarkIcon, queuedIcon } from '../common/icons.js';
-import { sendMessage, checkVideoExists, t } from './api.js';
+import { sendMessage, checkVideoExists, t, videoExistsCache } from './api.js';
 
 export function getDownloadButtonIconElement(button) {
   return button.querySelector('span');
@@ -68,31 +68,26 @@ export function createRoundedDownloadButton(videoId, options = {}) {
 }
 
 export function buildVideoButton(videoId, titleContainer, variant = 'default') {
-  let usesRoundedDesign =
-    variant === 'thumbnail-hover-actions' ||
-    variant === 'lockup-menu-below' ||
-    variant === 'playlist-menu-below' ||
-    variant === 'shorts-grid';
-  let roundedSize = variant === 'lockup-menu-below' || variant === 'playlist-menu-below' ? 36 : 32;
-  let roundedIconSize =
-    variant === 'lockup-menu-below' || variant === 'playlist-menu-below' ? 18 : 16;
+  // only visible while hovering the video
+  let ghostReveal = [
+    'lockup-menu-below',
+    'playlist-menu-below',
+    'playlist-panel',
+    'shorts-grid',
+  ].includes(variant);
+  let usesRoundedDesign = ghostReveal || variant === 'thumbnail-hover-actions';
+  let isLarge = variant === 'lockup-menu-below' || variant === 'playlist-menu-below';
 
   if (usesRoundedDesign) {
     let roundedButton = createRoundedDownloadButton(videoId, {
       title: `${t('download_video', 'TA download video')}: ${
         titleContainer.innerText
       } [${videoId}]`,
-      size: roundedSize,
-      iconSize: roundedIconSize,
-      ghostReveal:
-        variant === 'lockup-menu-below' ||
-        variant === 'playlist-menu-below' ||
-        variant === 'shorts-grid',
+      size: isLarge ? 36 : 32,
+      iconSize: isLarge ? 18 : 16,
+      ghostReveal,
       asButton: variant === 'thumbnail-hover-actions' || variant === 'shorts-grid',
-      deferStateRefresh:
-        variant === 'lockup-menu-below' ||
-        variant === 'playlist-menu-below' ||
-        variant === 'shorts-grid',
+      deferStateRefresh: ghostReveal,
     });
     roundedButton.classList.add(`ta-variant-${variant}`);
     return roundedButton;
@@ -177,46 +172,29 @@ export function buttonError(button) {
   button.dataset.taState = 'error';
 }
 
-export function buttonSuccess(button) {
-  let buttonSpan = button.querySelector('span');
-  if (buttonSpan === null) {
-    buttonSpan = button;
-  }
-  if (buttonSpan.innerHTML === 'Subscribe') {
-    buttonSpan.innerHTML = t('success', 'Success');
-    setTimeout(() => {
-      buttonSpan.innerHTML = t('unsubscribe', 'Unsubscribe');
-    }, 2000);
-  } else if (buttonSpan.innerHTML === 'Unsubscribe') {
-    buttonSpan.innerHTML = t('success', 'Success');
-    setTimeout(() => {
-      buttonSpan.innerHTML = t('subscribe', 'Subscribe');
-    }, 2000);
-  } else {
-    setButtonOpenState(button, button.dataset.openUrl);
-  }
+export function setButtonVideoId(button, videoId) {
+  button.dataset.id = videoId;
+  button.title = `${t('download_video', 'TA download video')}: ${videoId}`;
+  button.isChecked = false;
+  delete button.dataset.openUrl;
+  delete button.dataset.taState;
 }
 
-export function sendUrl(url, action, button) {
-  function handleResponse(message) {
-    console.log('sendUrl response: ' + JSON.stringify(message));
-    if (!message || (typeof message === 'object' && message.detail === 'Invalid token.')) {
-      buttonError(button);
-    } else {
-      buttonSuccess(button);
-    }
-  }
+export function setSubscribeState(button, subscribed) {
+  button.dataset.taSubscribed = String(subscribed);
+  delete button.dataset.taState;
+  button.textContent = subscribed ? t('unsubscribe', 'Unsubscribe') : t('subscribe', 'Subscribe');
+}
 
-  function handleError(e) {
-    console.log('error', e);
+export async function sendUrl(url, action, button, onSuccess) {
+  try {
+    let response = await sendMessage({ type: action, url });
+    if (!response) throw new Error('empty response');
+    onSuccess(button);
+  } catch (e) {
+    console.error(`${action} failed for ${url}`, e);
     buttonError(button);
   }
-
-  let message = { type: action, url };
-  console.log('youtube link: ' + JSON.stringify(message));
-
-  let sending = sendMessage(message);
-  sending.then(handleResponse, handleError);
 }
 
 export function sendDownload(button) {
@@ -227,29 +205,40 @@ export function sendDownload(button) {
   }
   let url = button.dataset.id;
   if (!url) return;
-  sendUrl(url, 'download', button);
+  sendUrl(url, 'download', button, () => {
+    // look it up again next time, it may be archived by then
+    videoExistsCache.delete(url);
+    setButtonQueuedState(button);
+  });
 }
 
-export function checkChannelSubscribed(channelSubButton) {
-  function handleResponse(message) {
-    if (!message || (typeof message === 'object' && message.channel_subscribed === false)) {
-      channelSubButton.innerText = t('subscribe', 'Subscribe');
-    } else if (typeof message === 'object' && message.channel_subscribed === true) {
-      channelSubButton.innerText = t('unsubscribe', 'Unsubscribe');
-    } else {
-      console.log('Unknown state');
-    }
-  }
-  function handleError(e) {
+export async function checkChannelSubscribed(channelSubButton) {
+  try {
+    let channel = await sendMessage({
+      type: 'getChannel',
+      channelHandle: channelSubButton.dataset.id,
+    });
+    // unknown channels resolve to false
+    setSubscribeState(channelSubButton, channel?.channel_subscribed === true);
+  } catch (e) {
     buttonError(channelSubButton);
-    channelSubButton.innerText = t('error', 'Error');
+    channelSubButton.textContent = t('error', 'Error');
     console.error('error', e);
   }
+}
 
-  let channelHandle = channelSubButton.dataset.id;
-  let message = { type: 'getChannel', channelHandle };
-  let sending = sendMessage(message);
-  sending.then(handleResponse, handleError);
+function toggleSubscription(channelSubButton) {
+  let { id: channelHandle, taSubscribed } = channelSubButton.dataset;
+  // still checking or lookup failed
+  if (!taSubscribed) return;
+
+  let subscribed = taSubscribed === 'true';
+  sendUrl(channelHandle, subscribed ? 'unsubscribe' : 'subscribe', channelSubButton, button => {
+    // ignore clicks until the new state is shown
+    delete button.dataset.taSubscribed;
+    button.textContent = t('success', 'Success');
+    setTimeout(() => setSubscribeState(button, !subscribed), 2000);
+  });
 }
 
 export function buildSpacer() {
@@ -262,22 +251,14 @@ export function buildSpacer() {
 export function buildChannelSubButton(channelHandle) {
   let channelSubButton = document.createElement('span');
   channelSubButton.classList.add('ta-channel-sub-button');
-  channelSubButton.innerText = t('checking', 'Checking...');
+  channelSubButton.textContent = t('checking', 'Checking...');
   channelSubButton.title = `${t('subscribe_to', 'TA Subscribe')}: ${channelHandle}`;
   channelSubButton.setAttribute('data-id', channelHandle);
   channelSubButton.setAttribute('data-type', 'channel');
 
   channelSubButton.addEventListener('click', e => {
     e.preventDefault();
-    if (channelSubButton.innerText === t('subscribe', 'Subscribe')) {
-      console.log(`subscribe to: ${channelHandle}`);
-      sendUrl(channelHandle, 'subscribe', channelSubButton);
-    } else if (channelSubButton.innerText === t('unsubscribe', 'Unsubscribe')) {
-      console.log(`unsubscribe from: ${channelHandle}`);
-      sendUrl(channelHandle, 'unsubscribe', channelSubButton);
-    } else {
-      console.log('Unknown state');
-    }
+    toggleSubscription(channelSubButton);
     e.stopPropagation();
   });
 
@@ -302,7 +283,7 @@ export function buildChannelDownloadButton() {
     channelDownloadButton.setAttribute('data-type', 'channel');
     channelDownloadButton.title = `${t(
       'download_channel',
-      'TA download channel'
+      'TA download channel',
     )}: ${currentLocation}`;
   }
   channelDownloadButton.innerHTML = downloadIcon;
@@ -333,12 +314,11 @@ export function buildChannelButtonDiv() {
 
 export function buildChannelButton(channelHandle) {
   let container = buildChannelButtonDiv();
-  let subBtn = buildChannelSubButton(channelHandle);
-  let spacer = buildSpacer();
-  let dlBtn = buildChannelDownloadButton();
-
-  container.appendChild(subBtn);
-  container.appendChild(spacer);
-  container.appendChild(dlBtn);
+  container.dataset.channelHandle = channelHandle || '';
+  // YouTube may not have rendered the handle yet
+  if (channelHandle) {
+    container.append(buildChannelSubButton(channelHandle), buildSpacer());
+  }
+  container.appendChild(buildChannelDownloadButton());
   return container;
 }

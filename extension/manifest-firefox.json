@@ -37,6 +37,12 @@
         "extension_pages": "script-src 'self'"
     },
     "background": {
-        "service_worker": "background.js"
+        "scripts": ["background.js"]
+    },
+    "browser_specific_settings": {
+        "gecko": {
+            "id": "tubearchivist-companion@flox1an",
+            "strict_min_version": "127.0"
+        }
     }
 }

@@ -10,6 +10,15 @@ export const shortsVideoContainerSelector = [
   'ytd-player',
 ].join(', ');
 
+export const channelContainerSelector = [
+  'yt-flexible-actions-view-model.ytPageHeaderViewModelFlexibleActions',
+  '.yt-page-header-view-model__page-header-flexible-actions',
+  '#owner',
+].join(', ');
+
+// surrounds the channel container and contains the channel handle
+export const channelHeaderSelector = 'yt-page-header-renderer, #owner';
+
 export const titleContainerSelector = [
   '#video-title',
   'a.ytLockupMetadataViewModelTitle',
@@ -29,6 +38,8 @@ export const videoCardRootSelector = [
   'ytd-compact-video-renderer',
   'ytd-grid-video-renderer',
   'ytd-playlist-video-renderer',
+  'ytd-playlist-panel-video-renderer', // video in playlist nav
+  'ytm-shorts-lockup-view-model', // shorts shelf in search and channel home
 ].join(', ');
 
 export const videoLinkSelector = [

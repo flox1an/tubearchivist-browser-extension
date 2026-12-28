@@ -4,14 +4,18 @@
   "scripts": {
     "build": "node build.js",
     "dev": "node build.js --watch",
-    "lint": "eslint 'src/**/*.js' 'extension/**/*.js'",
-    "format": "prettier --write 'src/**/*.js' 'extension/**/*.js'"
+    "lint": "eslint .",
+    "format": "prettier --write 'src/**/*.js' 'extension/**/*.js' 'tests/**/*.js' '*.js'",
+    "test": "node --test 'tests/**/*.test.js'"
   },
   "devDependencies": {
-    "esbuild": "^0.20.2",
-    "eslint": "^8.57.1",
-    "eslint-config-prettier": "^8.10.2",
-    "prettier": "^2.8.8"
+    "@eslint/js": "^10.0.1",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.4.0",
+    "eslint-config-prettier": "^10.1.8",
+    "globals": "^17.6.0",
+    "jsdom": "^27.0.0",
+    "prettier": "^3.8.3"
   },
   "prettier": {
     "singleQuote": true,

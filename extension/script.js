@@ -1,5 +1,87 @@
 "use strict";
 (() => {
+  // src/content-script/api.js
+  var videoExistsCache = /* @__PURE__ */ new Map();
+  var videoExistsInflight = /* @__PURE__ */ new Map();
+  function getBrowser() {
+    if (typeof chrome !== "undefined") {
+      if (typeof browser !== "undefined") {
+        return browser;
+      } else {
+        return chrome;
+      }
+    } else {
+      if (typeof browser !== "undefined") {
+        return browser;
+      }
+      throw new Error("Browser API not found");
+    }
+  }
+  var browserApi = getBrowser();
+  async function sendMessage(message) {
+    var _a;
+    let response;
+    try {
+      response = await browserApi.runtime.sendMessage(message);
+    } catch (e) {
+      if ((_a = e == null ? void 0 : e.message) == null ? void 0 : _a.includes("Extension context invalidated")) return;
+      throw e;
+    }
+    let { success, value } = response;
+    if (!success) {
+      throw value;
+    }
+    return value;
+  }
+  function t(key, fallbackValue) {
+    if (browserApi && browserApi.i18n) {
+      const msg = browserApi.i18n.getMessage(key);
+      if (msg) return msg;
+    }
+    return fallbackValue;
+  }
+  function checkVideoExists(taButton, setButtonOpenState2, setButtonDefaultState2) {
+    let videoId = taButton.dataset.id;
+    if (!videoId) return;
+    function applyExistsState(message) {
+      if (taButton.dataset.id !== videoId) return;
+      if (typeof message === "string" && message) {
+        setButtonOpenState2(taButton, message);
+      } else {
+        setButtonDefaultState2(taButton);
+      }
+      taButton.isChecked = true;
+    }
+    function handleError(e) {
+      if (taButton.dataset.id !== videoId) return;
+      setButtonDefaultState2(taButton);
+      taButton.isChecked = true;
+      console.log(`error: failed to get info from TA for video ${videoId}`);
+      console.error(e);
+    }
+    if (videoExistsCache.has(videoId)) {
+      let cached = videoExistsCache.get(videoId);
+      if (cached === true) {
+        videoExistsCache.delete(videoId);
+      } else {
+        applyExistsState(cached);
+        return;
+      }
+    }
+    if (videoExistsInflight.has(videoId)) {
+      videoExistsInflight.get(videoId).then(applyExistsState, handleError);
+      return;
+    }
+    let requestPromise = sendMessage({ type: "videoExists", videoId });
+    videoExistsInflight.set(videoId, requestPromise);
+    requestPromise.then((message) => {
+      videoExistsCache.set(videoId, message);
+      applyExistsState(message);
+    }).catch(handleError).finally(() => {
+      videoExistsInflight.delete(videoId);
+    });
+  }
+
   // src/common/selectors.js
   var shortsLinkSelector = 'a[href^="/shorts/"], a[href*="youtube.com/shorts/"]';
   var shortsVideoContainerSelector = [
@@ -9,6 +91,12 @@
     "ytd-shorts",
     "ytd-player"
   ].join(", ");
+  var channelContainerSelector = [
+    "yt-flexible-actions-view-model.ytPageHeaderViewModelFlexibleActions",
+    ".yt-page-header-view-model__page-header-flexible-actions",
+    "#owner"
+  ].join(", ");
+  var channelHeaderSelector = "yt-page-header-renderer, #owner";
   var titleContainerSelector = [
     "#video-title",
     "a.ytLockupMetadataViewModelTitle",
@@ -26,7 +114,11 @@
     "ytd-video-renderer",
     "ytd-compact-video-renderer",
     "ytd-grid-video-renderer",
-    "ytd-playlist-video-renderer"
+    "ytd-playlist-video-renderer",
+    "ytd-playlist-panel-video-renderer",
+    // video in playlist nav
+    "ytm-shorts-lockup-view-model"
+    // shorts shelf in search and channel home
   ].join(", ");
   var videoLinkSelector = [
     'a[href^="/watch"]',
@@ -34,6 +126,125 @@
     'a[href*="youtube.com/watch"]',
     'a[href*="youtube.com/shorts/"]'
   ].join(", ");
+
+  // src/common/video-url.js
+  function parseVideoHref(href, base = window.location.href) {
+    if (!href) return null;
+    let url;
+    try {
+      url = new URL(href, base);
+    } catch {
+      return null;
+    }
+    if (url.hostname !== "youtube.com" && !url.hostname.endsWith(".youtube.com")) return null;
+    let isShorts = url.pathname.startsWith("/shorts/");
+    let videoId = null;
+    if (isShorts) {
+      videoId = url.pathname.split("/")[2];
+    } else if (url.pathname === "/watch") {
+      videoId = url.searchParams.get("v");
+    }
+    return videoId ? { videoId, isShorts } : null;
+  }
+  function parseShortsVideoId(href) {
+    let info = parseVideoHref(href);
+    return (info == null ? void 0 : info.isShorts) ? info.videoId : null;
+  }
+
+  // src/content-script/dom-helpers.js
+  function getElementViewportIntersectionArea(element) {
+    if (!element) return 0;
+    const rect = element.getBoundingClientRect();
+    const width = Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0));
+    const height = Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
+    return width * height;
+  }
+  function getVideoIdFromShortsContext(element) {
+    var _a;
+    if (!element) return null;
+    let container = element.closest(shortsVideoContainerSelector);
+    while (container) {
+      let directLink = container.matches(shortsLinkSelector) ? container : container.querySelector(shortsLinkSelector);
+      let videoId = parseShortsVideoId(directLink == null ? void 0 : directLink.getAttribute("href"));
+      if (videoId) return videoId;
+      container = ((_a = container.parentElement) == null ? void 0 : _a.closest(shortsVideoContainerSelector)) || null;
+    }
+    let nearbyLink = element.closest(shortsLinkSelector);
+    return parseShortsVideoId(nearbyLink == null ? void 0 : nearbyLink.getAttribute("href"));
+  }
+  function getShortsVideoIdFromViewport() {
+    const points = [
+      [window.innerWidth / 2, window.innerHeight / 2],
+      [window.innerWidth / 2, window.innerHeight * 0.65],
+      [window.innerWidth / 2, window.innerHeight * 0.35]
+    ];
+    for (let [x, y] of points) {
+      for (let element of document.elementsFromPoint(x, y)) {
+        let videoId = getVideoIdFromShortsContext(element);
+        if (videoId) return videoId;
+      }
+    }
+    return null;
+  }
+  function getShortsVideoIdFromVisibleLinks() {
+    let bestCandidate = null;
+    let bestArea = 0;
+    for (let link of document.querySelectorAll(shortsLinkSelector)) {
+      let videoId = parseShortsVideoId(link.getAttribute("href"));
+      if (!videoId) continue;
+      let area = getElementViewportIntersectionArea(link);
+      if (area > bestArea) {
+        bestArea = area;
+        bestCandidate = videoId;
+      }
+    }
+    return bestCandidate;
+  }
+  function getShortsPlaybackContainerFromViewport() {
+    const points = [
+      [window.innerWidth / 2, window.innerHeight / 2],
+      [window.innerWidth / 2, window.innerHeight * 0.65],
+      [window.innerWidth / 2, window.innerHeight * 0.35]
+    ];
+    for (let [x, y] of points) {
+      for (let element of document.elementsFromPoint(x, y)) {
+        let container = element.closest("ytd-reel-video-renderer, ytd-reel-player-overlay-renderer");
+        if (container) return container;
+      }
+    }
+    return null;
+  }
+  function getPlaybackPlayer() {
+    const players = [...document.querySelectorAll("video.html5-main-video, ytd-player video, video")];
+    if (players.length <= 1) return players[0] || null;
+    players.sort((left, right) => {
+      const playingScore = Number(!right.paused) - Number(!left.paused);
+      if (playingScore !== 0) return playingScore;
+      return getElementViewportIntersectionArea(right) - getElementViewportIntersectionArea(left);
+    });
+    return players[0] || null;
+  }
+  function getCurrentPlaybackContainer() {
+    let player = getPlaybackPlayer();
+    if (window.location.pathname.startsWith("/shorts/")) {
+      return getShortsPlaybackContainerFromViewport() || (player == null ? void 0 : player.closest("ytd-reel-video-renderer, ytd-reel-player-overlay-renderer, ytd-shorts")) || null;
+    }
+    return (player == null ? void 0 : player.closest("ytd-watch-flexy, ytd-player, #columns, #primary, body")) || null;
+  }
+  function getCurrentPlaybackVideoId() {
+    if (window.location.pathname === "/watch") {
+      return new URLSearchParams(window.location.search).get("v");
+    }
+    if (window.location.pathname.startsWith("/shorts/")) {
+      let player = getPlaybackPlayer();
+      let videoId = getVideoIdFromShortsContext(player) || getShortsVideoIdFromViewport() || getShortsVideoIdFromVisibleLinks();
+      return videoId || window.location.pathname.split("/")[2] || null;
+    }
+    return null;
+  }
+  function isAdShowing() {
+    return Boolean(document.querySelector(".html5-video-player.ad-showing"));
+  }
 
   // src/common/icons.js
   var downloadIcon = `<svg version="1.1" id="Layer_1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" x="0px" y="0px"
@@ -115,447 +326,7 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
 </g>
 </g>
 </svg>`;
-
-  // src/content-script/api.js
-  var videoExistsCache = /* @__PURE__ */ new Map();
-  var videoExistsInflight = /* @__PURE__ */ new Map();
-  function getBrowser() {
-    if (typeof chrome !== "undefined") {
-      if (typeof browser !== "undefined") {
-        return browser;
-      } else {
-        return chrome;
-      }
-    } else {
-      if (typeof browser !== "undefined") {
-        return browser;
-      }
-      throw new Error("Browser API not found");
-    }
-  }
-  var browserApi = getBrowser();
-  async function sendMessage(message) {
-    var _a;
-    let response;
-    try {
-      response = await browserApi.runtime.sendMessage(message);
-    } catch (e) {
-      if ((_a = e == null ? void 0 : e.message) == null ? void 0 : _a.includes("Extension context invalidated"))
-        return;
-      throw e;
-    }
-    let { success, value } = response;
-    if (!success) {
-      throw value;
-    }
-    return value;
-  }
-  function t(key, fallbackValue) {
-    if (browserApi && browserApi.i18n) {
-      const msg = browserApi.i18n.getMessage(key);
-      if (msg)
-        return msg;
-    }
-    return fallbackValue;
-  }
-  function checkVideoExists(taButton, setButtonOpenState2, setButtonDefaultState2) {
-    let videoId = taButton.dataset.id;
-    if (!videoId)
-      return;
-    function applyExistsState(message) {
-      if (taButton.dataset.id !== videoId)
-        return;
-      if (typeof message === "string" && message) {
-        setButtonOpenState2(taButton, message);
-      } else {
-        setButtonDefaultState2(taButton);
-      }
-      taButton.isChecked = true;
-    }
-    function handleError(e) {
-      if (taButton.dataset.id !== videoId)
-        return;
-      setButtonDefaultState2(taButton);
-      taButton.isChecked = true;
-      console.log(`error: failed to get info from TA for video ${videoId}`);
-      console.error(e);
-    }
-    if (videoExistsCache.has(videoId)) {
-      let cached = videoExistsCache.get(videoId);
-      if (cached === true) {
-        videoExistsCache.delete(videoId);
-      } else {
-        applyExistsState(cached);
-        return;
-      }
-    }
-    if (videoExistsInflight.has(videoId)) {
-      videoExistsInflight.get(videoId).then(applyExistsState, handleError);
-      return;
-    }
-    let requestPromise = sendMessage({ type: "videoExists", videoId });
-    videoExistsInflight.set(videoId, requestPromise);
-    requestPromise.then((message) => {
-      videoExistsCache.set(videoId, message);
-      applyExistsState(message);
-    }).catch(handleError).finally(() => {
-      videoExistsInflight.delete(videoId);
-    });
-  }
-
-  // src/content-script/dom-helpers.js
-  function parseShortsVideoIdFromHref(href) {
-    if (!href)
-      return null;
-    try {
-      const url = new URL(href, window.location.href);
-      if (!url.pathname.startsWith("/shorts/"))
-        return null;
-      return url.pathname.split("/")[2] || null;
-    } catch {
-      return null;
-    }
-  }
-  function getElementViewportIntersectionArea(element) {
-    if (!element)
-      return 0;
-    const rect = element.getBoundingClientRect();
-    const width = Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0));
-    const height = Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
-    return width * height;
-  }
-  function getVideoIdFromShortsContext(element) {
-    var _a;
-    if (!element)
-      return null;
-    let container = element.closest(shortsVideoContainerSelector);
-    while (container) {
-      let directLink = container.matches(shortsLinkSelector) ? container : container.querySelector(shortsLinkSelector);
-      let videoId = parseShortsVideoIdFromHref(directLink == null ? void 0 : directLink.getAttribute("href"));
-      if (videoId)
-        return videoId;
-      container = ((_a = container.parentElement) == null ? void 0 : _a.closest(shortsVideoContainerSelector)) || null;
-    }
-    let nearbyLink = element.closest(shortsLinkSelector);
-    return parseShortsVideoIdFromHref(nearbyLink == null ? void 0 : nearbyLink.getAttribute("href"));
-  }
-  function getShortsVideoIdFromViewport() {
-    const points = [
-      [window.innerWidth / 2, window.innerHeight / 2],
-      [window.innerWidth / 2, window.innerHeight * 0.65],
-      [window.innerWidth / 2, window.innerHeight * 0.35]
-    ];
-    for (let [x, y] of points) {
-      for (let element of document.elementsFromPoint(x, y)) {
-        let videoId = getVideoIdFromShortsContext(element);
-        if (videoId)
-          return videoId;
-      }
-    }
-    return null;
-  }
-  function getShortsVideoIdFromVisibleLinks() {
-    let bestCandidate = null;
-    let bestArea = 0;
-    for (let link of document.querySelectorAll(shortsLinkSelector)) {
-      let videoId = parseShortsVideoIdFromHref(link.getAttribute("href"));
-      if (!videoId)
-        continue;
-      let area = getElementViewportIntersectionArea(link);
-      if (area > bestArea) {
-        bestArea = area;
-        bestCandidate = videoId;
-      }
-    }
-    return bestCandidate;
-  }
-  function getShortsPlaybackContainerFromViewport() {
-    const points = [
-      [window.innerWidth / 2, window.innerHeight / 2],
-      [window.innerWidth / 2, window.innerHeight * 0.65],
-      [window.innerWidth / 2, window.innerHeight * 0.35]
-    ];
-    for (let [x, y] of points) {
-      for (let element of document.elementsFromPoint(x, y)) {
-        let container = element.closest("ytd-reel-video-renderer, ytd-reel-player-overlay-renderer");
-        if (container)
-          return container;
-      }
-    }
-    return null;
-  }
-  function getPlaybackPlayer() {
-    const players = [...document.querySelectorAll("video.html5-main-video, ytd-player video, video")];
-    if (players.length <= 1)
-      return players[0] || null;
-    players.sort((left, right) => {
-      const playingScore = Number(!right.paused) - Number(!left.paused);
-      if (playingScore !== 0)
-        return playingScore;
-      return getElementViewportIntersectionArea(right) - getElementViewportIntersectionArea(left);
-    });
-    return players[0] || null;
-  }
-  function getCurrentPlaybackContainer() {
-    let player = getPlaybackPlayer();
-    if (window.location.pathname.startsWith("/shorts/")) {
-      return getShortsPlaybackContainerFromViewport() || (player == null ? void 0 : player.closest("ytd-reel-video-renderer, ytd-reel-player-overlay-renderer, ytd-shorts")) || null;
-    }
-    return (player == null ? void 0 : player.closest("ytd-watch-flexy, ytd-player, #columns, #primary, body")) || null;
-  }
-  function getCurrentPlaybackVideoId() {
-    if (window.location.pathname === "/watch") {
-      return new URLSearchParams(window.location.search).get("v");
-    }
-    if (window.location.pathname.startsWith("/shorts/")) {
-      let player = getPlaybackPlayer();
-      let videoId = getVideoIdFromShortsContext(player) || getShortsVideoIdFromViewport() || getShortsVideoIdFromVisibleLinks();
-      return videoId || window.location.pathname.split("/")[2] || null;
-    }
-    return null;
-  }
-  function isAdShowing() {
-    return Boolean(document.querySelector(".html5-video-player.ad-showing"));
-  }
-
-  // src/content-script/watch-progress.js
-  var watchAutoQueueRatioThreshold = 0.2;
-  var watchAutoQueueMinSeconds = 60;
-  var watchAutoQueueMaxSeconds = 600;
-  var watchAutoQueueShortRatioThreshold = 0.8;
-  var watchAutoQueueMaxDeltaSeconds = 2;
-  var watchAutoQueueRetryCooldownMs = 3e4;
-  var watchAutoQueueEnabled = false;
-  var watchProgressState = null;
-  function setWatchAutoQueueEnabled(value) {
-    watchAutoQueueEnabled = value;
-  }
-  async function loadWatchAutoQueuePreference() {
-    var _a;
-    try {
-      let stored = await browserApi.storage.local.get("watchAutoQueue");
-      watchAutoQueueEnabled = ((_a = stored == null ? void 0 : stored.watchAutoQueue) == null ? void 0 : _a.checked) === true;
-    } catch (error) {
-      console.error("failed to load watch auto queue preference", error);
-    }
-  }
-  function resetWatchProgressState(videoId = null) {
-    watchProgressState = {
-      videoId,
-      watchedSeconds: 0,
-      queued: false,
-      queueAttemptInFlight: false,
-      lastQueueAttemptAt: 0,
-      lastCurrentTime: null,
-      lastTickAt: null,
-      lastLoggedBucket: -1
-    };
-  }
-  function getWatchAutoQueueTargetSeconds(duration) {
-    if (duration <= watchAutoQueueMinSeconds) {
-      return duration * watchAutoQueueShortRatioThreshold;
-    }
-    return Math.min(
-      Math.max(duration * watchAutoQueueRatioThreshold, watchAutoQueueMinSeconds),
-      watchAutoQueueMaxSeconds
-    );
-  }
-  function logWatchProgress(message, metadata = {}) {
-    console.log("[TA auto queue]", message, metadata);
-  }
-  async function maybeAutoQueueVideo(videoId, state, reason) {
-    if (!videoId || !state || state.queueAttemptInFlight)
-      return false;
-    if (Date.now() - state.lastQueueAttemptAt < watchAutoQueueRetryCooldownMs)
-      return false;
-    state.queueAttemptInFlight = true;
-    state.lastQueueAttemptAt = Date.now();
-    logWatchProgress("queue attempt starting", { videoId, reason });
-    try {
-      let existingVideoUrl = await sendMessage({ type: "videoExists", videoId });
-      if (existingVideoUrl !== false) {
-        logWatchProgress("queue skipped because video already exists in TA", { videoId, reason });
-        state.queued = true;
-        return true;
-      }
-      await sendMessage({ type: "download", url: videoId });
-      logWatchProgress("queue request sent successfully", { videoId, reason });
-      state.queued = true;
-      return true;
-    } catch (error) {
-      console.error("[TA auto queue] queue request failed", { videoId, reason, error });
-    } finally {
-      if ((state == null ? void 0 : state.videoId) === videoId) {
-        state.queueAttemptInFlight = false;
-      }
-    }
-    return false;
-  }
-  async function maybeAutoQueueWatchedVideo(videoId) {
-    return maybeAutoQueueVideo(videoId, watchProgressState, "watched");
-  }
-  function trackWatchProgress() {
-    if (!watchAutoQueueEnabled)
-      return;
-    let videoId = getCurrentPlaybackVideoId();
-    if (!videoId) {
-      resetWatchProgressState();
-      return;
-    }
-    if (!watchProgressState || watchProgressState.videoId !== videoId) {
-      resetWatchProgressState(videoId);
-      logWatchProgress("tracking started", { videoId, pathname: window.location.pathname });
-    }
-    let player = getPlaybackPlayer();
-    if (!player || !Number.isFinite(player.duration) || player.duration <= 0 || isAdShowing()) {
-      if (!player) {
-        logWatchProgress("waiting for player element", { videoId });
-      }
-      watchProgressState.lastCurrentTime = null;
-      watchProgressState.lastTickAt = Date.now();
-      return;
-    }
-    const now = Date.now();
-    const currentTime = player.currentTime;
-    const duration = player.duration;
-    const lastCurrentTime = watchProgressState.lastCurrentTime;
-    const lastTickAt = watchProgressState.lastTickAt;
-    if (!player.paused && lastCurrentTime != null && lastTickAt != null) {
-      let deltaSeconds = currentTime - lastCurrentTime;
-      let elapsedSeconds = (now - lastTickAt) / 1e3;
-      if (deltaSeconds > 0 && deltaSeconds <= watchAutoQueueMaxDeltaSeconds && deltaSeconds <= elapsedSeconds + 0.5) {
-        watchProgressState.watchedSeconds += deltaSeconds;
-      }
-    }
-    watchProgressState.lastCurrentTime = currentTime;
-    watchProgressState.lastTickAt = now;
-    if (watchProgressState.queued)
-      return;
-    let targetSeconds = getWatchAutoQueueTargetSeconds(duration);
-    let progressBucket = Math.floor(watchProgressState.watchedSeconds / 15);
-    if (progressBucket > watchProgressState.lastLoggedBucket) {
-      watchProgressState.lastLoggedBucket = progressBucket;
-      logWatchProgress("progress update", {
-        videoId,
-        watchedSeconds: Math.round(watchProgressState.watchedSeconds),
-        targetSeconds: Math.round(targetSeconds),
-        duration: Math.round(duration)
-      });
-    }
-    if (watchProgressState.watchedSeconds >= targetSeconds) {
-      logWatchProgress("watch threshold reached", {
-        videoId,
-        watchedSeconds: Math.round(watchProgressState.watchedSeconds),
-        targetSeconds: Math.round(targetSeconds)
-      });
-      maybeAutoQueueWatchedVideo(videoId);
-    }
-  }
-
-  // src/content-script/like-tracker.js
-  var likeAutoQueueEnabled = false;
-  var likeQueueState = null;
-  function setLikeAutoQueueEnabled(value) {
-    likeAutoQueueEnabled = value;
-  }
-  async function loadLikeAutoQueuePreference() {
-    var _a;
-    try {
-      let stored = await browserApi.storage.local.get("likeAutoQueue");
-      likeAutoQueueEnabled = ((_a = stored == null ? void 0 : stored.likeAutoQueue) == null ? void 0 : _a.checked) === true;
-    } catch (error) {
-      console.error("failed to load like auto queue preference", error);
-    }
-  }
-  function resetLikeQueueState(videoId = null) {
-    likeQueueState = {
-      videoId,
-      queued: false,
-      queueAttemptInFlight: false,
-      lastQueueAttemptAt: 0,
-      lastLiked: false
-    };
-  }
-  function getLikeButtons() {
-    return [
-      ...document.querySelectorAll(
-        [
-          "like-button-view-model button[aria-pressed]",
-          "segmented-like-dislike-button-view-model button[aria-pressed]",
-          "ytd-toggle-button-renderer button[aria-pressed]",
-          "toggle-button-view-model button[aria-pressed]",
-          "like-button-view-model button",
-          "segmented-like-dislike-button-view-model button"
-        ].join(", ")
-      )
-    ];
-  }
-  function isLikeButton(button) {
-    var _a;
-    if (!button)
-      return false;
-    let label = [
-      button.getAttribute("aria-label"),
-      button.getAttribute("title"),
-      button.textContent,
-      (_a = button.closest("[aria-label]")) == null ? void 0 : _a.getAttribute("aria-label")
-    ].filter(Boolean).join(" ").toLowerCase();
-    return label.includes("like") || label.includes("mag ich") || label.includes("gef\xE4llt");
-  }
-  function getCurrentLikeButton() {
-    var _a;
-    let playbackContainer = getCurrentPlaybackContainer();
-    if (playbackContainer) {
-      let buttonInPlaybackContainer = [...playbackContainer.querySelectorAll("button")].find(
-        (button) => isLikeButton(button)
-      );
-      if (buttonInPlaybackContainer)
-        return buttonInPlaybackContainer;
-    }
-    let videoId = getCurrentPlaybackVideoId();
-    if (window.location.pathname.startsWith("/shorts/") && videoId) {
-      let matchingShortsContainer = [...document.querySelectorAll("ytd-reel-video-renderer")].find(
-        (container) => {
-          let link = container.querySelector(shortsLinkSelector);
-          return parseShortsVideoIdFromHref(link == null ? void 0 : link.getAttribute("href")) === videoId;
-        }
-      );
-      let buttonInMatchingShortsContainer = [
-        ...(matchingShortsContainer == null ? void 0 : matchingShortsContainer.querySelectorAll("button")) || []
-      ].find((button) => isLikeButton(button));
-      if (buttonInMatchingShortsContainer)
-        return buttonInMatchingShortsContainer;
-    }
-    let visibleLikeButtons = getLikeButtons().filter((button) => isLikeButton(button)).map((button) => ({ button, area: getElementViewportIntersectionArea(button) })).filter((item) => item.area > 0).sort((left, right) => right.area - left.area);
-    return ((_a = visibleLikeButtons[0]) == null ? void 0 : _a.button) || null;
-  }
-  function isVideoLiked(button) {
-    return (button == null ? void 0 : button.getAttribute("aria-pressed")) === "true";
-  }
-  function trackLikedVideoState() {
-    if (!likeAutoQueueEnabled)
-      return;
-    let videoId = getCurrentPlaybackVideoId();
-    if (!videoId) {
-      resetLikeQueueState();
-      return;
-    }
-    if (!likeQueueState || likeQueueState.videoId !== videoId) {
-      resetLikeQueueState(videoId);
-      logWatchProgress("like tracking started", { videoId, pathname: window.location.pathname });
-    }
-    let likeButton = getCurrentLikeButton();
-    if (!likeButton) {
-      logWatchProgress("waiting for like button", { videoId });
-      return;
-    }
-    let liked = isVideoLiked(likeButton);
-    if (liked && !likeQueueState.lastLiked && !likeQueueState.queued) {
-      logWatchProgress("like detected", { videoId });
-      maybeAutoQueueVideo(videoId, likeQueueState, "liked");
-    }
-    likeQueueState.lastLiked = liked;
-  }
+  var queuedIcon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><title>clock-outline</title><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8Zm.5-13h-1v6l5.2 3.1.5-.9-4.7-2.7Z"/></svg>`;
 
   // src/content-script/button-factory.js
   function stopYouTubeThumbnailEvent(event) {
@@ -612,17 +383,22 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
     return dlButton;
   }
   function buildVideoButton(videoId, titleContainer, variant = "default") {
-    let usesRoundedDesign = variant === "thumbnail-hover-actions" || variant === "lockup-menu-below" || variant === "playlist-menu-below" || variant === "shorts-grid";
-    let roundedSize = variant === "lockup-menu-below" || variant === "playlist-menu-below" ? 36 : 32;
-    let roundedIconSize = variant === "lockup-menu-below" || variant === "playlist-menu-below" ? 18 : 16;
+    let ghostReveal = [
+      "lockup-menu-below",
+      "playlist-menu-below",
+      "playlist-panel",
+      "shorts-grid"
+    ].includes(variant);
+    let usesRoundedDesign = ghostReveal || variant === "thumbnail-hover-actions";
+    let isLarge = variant === "lockup-menu-below" || variant === "playlist-menu-below";
     if (usesRoundedDesign) {
       let roundedButton = createRoundedDownloadButton(videoId, {
         title: `${t("download_video", "TA download video")}: ${titleContainer.innerText} [${videoId}]`,
-        size: roundedSize,
-        iconSize: roundedIconSize,
-        ghostReveal: variant === "lockup-menu-below" || variant === "playlist-menu-below" || variant === "shorts-grid",
+        size: isLarge ? 36 : 32,
+        iconSize: isLarge ? 18 : 16,
+        ghostReveal,
         asButton: variant === "thumbnail-hover-actions" || variant === "shorts-grid",
-        deferStateRefresh: variant === "lockup-menu-below" || variant === "playlist-menu-below" || variant === "shorts-grid"
+        deferStateRefresh: ghostReveal
       });
       roundedButton.classList.add(`ta-variant-${variant}`);
       return roundedButton;
@@ -648,13 +424,11 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
     return dlButton;
   }
   function styleChannelDownloadSegmentIcon(button) {
-    if (!button.classList.contains("ta-channel-download-segment"))
-      return;
+    if (!button.classList.contains("ta-channel-download-segment")) return;
     let iconWrapper = button.querySelector(".ta-channel-download-icon-wrap");
     if (!iconWrapper) {
       let icon = button.querySelector("svg");
-      if (!icon)
-        return;
+      if (!icon) return;
       iconWrapper = document.createElement("span");
       iconWrapper.classList.add("ta-channel-download-icon-wrap");
       icon.replaceWith(iconWrapper);
@@ -669,6 +443,14 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
     button.dataset.taState = "download";
     delete button.dataset.openUrl;
   }
+  function setButtonQueuedState(button) {
+    let buttonSpan = button.querySelector("span") || button;
+    buttonSpan.innerHTML = queuedIcon;
+    styleChannelDownloadSegmentIcon(button);
+    buttonSpan.title = t("queued", "Queued");
+    button.dataset.taState = "queued";
+    delete button.dataset.openUrl;
+  }
   function setButtonOpenState(button, openUrl) {
     let buttonSpan = button.querySelector("span") || button;
     buttonSpan.innerHTML = checkmarkIcon;
@@ -678,8 +460,7 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
     button.dataset.openUrl = openUrl;
   }
   function refreshVideoButtonState(button) {
-    if (!button || button.dataset.type !== "video" || !button.dataset.id)
-      return;
+    if (!button || button.dataset.type !== "video" || !button.dataset.id) return;
     setButtonDefaultState(button);
     button.isChecked = false;
     checkVideoExists(button, setButtonOpenState, setButtonDefaultState);
@@ -687,42 +468,27 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
   function buttonError(button) {
     button.dataset.taState = "error";
   }
-  function buttonSuccess(button) {
-    let buttonSpan = button.querySelector("span");
-    if (buttonSpan === null) {
-      buttonSpan = button;
-    }
-    if (buttonSpan.innerHTML === "Subscribe") {
-      buttonSpan.innerHTML = t("success", "Success");
-      setTimeout(() => {
-        buttonSpan.innerHTML = t("unsubscribe", "Unsubscribe");
-      }, 2e3);
-    } else if (buttonSpan.innerHTML === "Unsubscribe") {
-      buttonSpan.innerHTML = t("success", "Success");
-      setTimeout(() => {
-        buttonSpan.innerHTML = t("subscribe", "Subscribe");
-      }, 2e3);
-    } else {
-      setButtonOpenState(button, button.dataset.openUrl);
-    }
+  function setButtonVideoId(button, videoId) {
+    button.dataset.id = videoId;
+    button.title = `${t("download_video", "TA download video")}: ${videoId}`;
+    button.isChecked = false;
+    delete button.dataset.openUrl;
+    delete button.dataset.taState;
   }
-  function sendUrl(url, action, button) {
-    function handleResponse(message2) {
-      console.log("sendUrl response: " + JSON.stringify(message2));
-      if (!message2 || typeof message2 === "object" && message2.detail === "Invalid token.") {
-        buttonError(button);
-      } else {
-        buttonSuccess(button);
-      }
-    }
-    function handleError(e) {
-      console.log("error", e);
+  function setSubscribeState(button, subscribed) {
+    button.dataset.taSubscribed = String(subscribed);
+    delete button.dataset.taState;
+    button.textContent = subscribed ? t("unsubscribe", "Unsubscribe") : t("subscribe", "Subscribe");
+  }
+  async function sendUrl(url, action, button, onSuccess) {
+    try {
+      let response = await sendMessage({ type: action, url });
+      if (!response) throw new Error("empty response");
+      onSuccess(button);
+    } catch (e) {
+      console.error(`${action} failed for ${url}`, e);
       buttonError(button);
     }
-    let message = { type: action, url };
-    console.log("youtube link: " + JSON.stringify(message));
-    let sending = sendMessage(message);
-    sending.then(handleResponse, handleError);
   }
   function sendDownload(button) {
     var _a;
@@ -732,29 +498,34 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
       return;
     }
     let url = button.dataset.id;
-    if (!url)
-      return;
-    sendUrl(url, "download", button);
+    if (!url) return;
+    sendUrl(url, "download", button, () => {
+      videoExistsCache.delete(url);
+      setButtonQueuedState(button);
+    });
   }
-  function checkChannelSubscribed(channelSubButton) {
-    function handleResponse(message2) {
-      if (!message2 || typeof message2 === "object" && message2.channel_subscribed === false) {
-        channelSubButton.innerText = t("subscribe", "Subscribe");
-      } else if (typeof message2 === "object" && message2.channel_subscribed === true) {
-        channelSubButton.innerText = t("unsubscribe", "Unsubscribe");
-      } else {
-        console.log("Unknown state");
-      }
-    }
-    function handleError(e) {
+  async function checkChannelSubscribed(channelSubButton) {
+    try {
+      let channel = await sendMessage({
+        type: "getChannel",
+        channelHandle: channelSubButton.dataset.id
+      });
+      setSubscribeState(channelSubButton, (channel == null ? void 0 : channel.channel_subscribed) === true);
+    } catch (e) {
       buttonError(channelSubButton);
-      channelSubButton.innerText = t("error", "Error");
+      channelSubButton.textContent = t("error", "Error");
       console.error("error", e);
     }
-    let channelHandle = channelSubButton.dataset.id;
-    let message = { type: "getChannel", channelHandle };
-    let sending = sendMessage(message);
-    sending.then(handleResponse, handleError);
+  }
+  function toggleSubscription(channelSubButton) {
+    let { id: channelHandle, taSubscribed } = channelSubButton.dataset;
+    if (!taSubscribed) return;
+    let subscribed = taSubscribed === "true";
+    sendUrl(channelHandle, subscribed ? "unsubscribe" : "subscribe", channelSubButton, (button) => {
+      delete button.dataset.taSubscribed;
+      button.textContent = t("success", "Success");
+      setTimeout(() => setSubscribeState(button, !subscribed), 2e3);
+    });
   }
   function buildSpacer() {
     let spacer = document.createElement("span");
@@ -765,21 +536,13 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
   function buildChannelSubButton(channelHandle) {
     let channelSubButton = document.createElement("span");
     channelSubButton.classList.add("ta-channel-sub-button");
-    channelSubButton.innerText = t("checking", "Checking...");
+    channelSubButton.textContent = t("checking", "Checking...");
     channelSubButton.title = `${t("subscribe_to", "TA Subscribe")}: ${channelHandle}`;
     channelSubButton.setAttribute("data-id", channelHandle);
     channelSubButton.setAttribute("data-type", "channel");
     channelSubButton.addEventListener("click", (e) => {
       e.preventDefault();
-      if (channelSubButton.innerText === t("subscribe", "Subscribe")) {
-        console.log(`subscribe to: ${channelHandle}`);
-        sendUrl(channelHandle, "subscribe", channelSubButton);
-      } else if (channelSubButton.innerText === t("unsubscribe", "Unsubscribe")) {
-        console.log(`unsubscribe from: ${channelHandle}`);
-        sendUrl(channelHandle, "unsubscribe", channelSubButton);
-      } else {
-        console.log("Unknown state");
-      }
+      toggleSubscription(channelSubButton);
       e.stopPropagation();
     });
     checkChannelSubscribed(channelSubButton);
@@ -828,25 +591,114 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
   }
   function buildChannelButton(channelHandle) {
     let container = buildChannelButtonDiv();
-    let subBtn = buildChannelSubButton(channelHandle);
-    let spacer = buildSpacer();
-    let dlBtn = buildChannelDownloadButton();
-    container.appendChild(subBtn);
-    container.appendChild(spacer);
-    container.appendChild(dlBtn);
+    container.dataset.channelHandle = channelHandle || "";
+    if (channelHandle) {
+      container.append(buildChannelSubButton(channelHandle), buildSpacer());
+    }
+    container.appendChild(buildChannelDownloadButton());
     return container;
   }
 
-  // src/content-script/index.js
-  var injectThrottleMs = 120;
-  var watchAutoQueuePollMs = 1e3;
+  // src/content-script/page-buttons.js
+  function adjustOwner(channelContainer) {
+    return channelContainer.querySelector(".ytFlexibleActionsViewModelActionRow") || channelContainer.querySelector("#buttons") || channelContainer;
+  }
+  function getChannelHandle(channelContainer) {
+    function findHandleString(container) {
+      let result = null;
+      function recursiveTraversal(element) {
+        for (let child of element.children) {
+          if (child.tagName === "A" && child.hasAttribute("href")) {
+            const href = child.getAttribute("href");
+            const match = href.match(/\/@[^/]+/);
+            if (match) {
+              result = match[0].substring(1);
+              return;
+            }
+          }
+          if (child.children.length === 0 && child.textContent.trim().startsWith("@")) {
+            result = child.textContent.trim();
+            return;
+          }
+          recursiveTraversal(child);
+          if (result) return;
+        }
+      }
+      recursiveTraversal(container);
+      return result;
+    }
+    let channelHandle = findHandleString(channelContainer.parentElement);
+    return channelHandle;
+  }
+  function buildShortsButton() {
+    let videoId = window.location.pathname.split("/")[2];
+    if (!videoId) return null;
+    let wrapper = document.createElement("div");
+    wrapper.classList.add("ta-shorts-button-wrapper");
+    let btn = document.createElement("button");
+    btn.setAttribute("data-id", videoId);
+    btn.setAttribute("data-type", "video");
+    btn.title = `${t("download_video", "TA download video")}: ${videoId}`;
+    btn.classList.add("ta-shorts-button", "ta-hover-action");
+    let iconSpan = document.createElement("span");
+    iconSpan.innerHTML = downloadIcon;
+    iconSpan.classList.add("ta-shorts-button-icon");
+    btn.appendChild(iconSpan);
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      sendDownload(btn);
+      e.stopPropagation();
+    });
+    captureDownloadButtonPointerEvents(btn);
+    let label = document.createElement("div");
+    label.innerText = "TA";
+    label.style.setProperty("color", "white", "important");
+    label.style.fontSize = "12px";
+    label.style.fontWeight = "500";
+    wrapper.appendChild(btn);
+    wrapper.appendChild(label);
+    return { wrapper, btn };
+  }
+  function getShortsContainer() {
+    if (!window.location.pathname.startsWith("/shorts/")) return null;
+    return document.querySelector("reel-action-bar-view-model");
+  }
+  function ensureShortsPlayerButton() {
+    let shortsContainer = getShortsContainer();
+    if (shortsContainer) {
+      if (shortsContainer.hasTA && !shortsContainer.querySelector(".ta-shorts-button")) {
+        shortsContainer.hasTA = false;
+      }
+      if (!shortsContainer.hasTA) {
+        let result = buildShortsButton();
+        if (result) {
+          let { wrapper, btn } = result;
+          shortsContainer.insertBefore(wrapper, shortsContainer.firstElementChild);
+          shortsContainer.hasTA = true;
+          refreshVideoButtonState(btn);
+        }
+      }
+    }
+  }
+  function ensureChannelButtons() {
+    let channelContainerNodes = document.querySelectorAll(channelContainerSelector);
+    for (let channelContainer of channelContainerNodes) {
+      channelContainer = adjustOwner(channelContainer);
+      let channelHandle = getChannelHandle(channelContainer) || "";
+      let existingButton = channelContainer.querySelector(".ta-channel-button");
+      if ((existingButton == null ? void 0 : existingButton.dataset.channelHandle) === channelHandle) continue;
+      existingButton == null ? void 0 : existingButton.remove();
+      channelContainer.appendChild(buildChannelButton(channelHandle));
+    }
+  }
+
+  // src/content-script/throttled.js
   function throttled(callback, time) {
     let throttleBlock = false;
     let lastArgs;
     return (...args) => {
       lastArgs = args;
-      if (throttleBlock)
-        return;
+      if (throttleBlock) return;
       throttleBlock = true;
       setTimeout(() => {
         throttleBlock = false;
@@ -854,56 +706,43 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
       }, time);
     };
   }
+
+  // src/content-script/video-cards.js
   function isElementVisible(element) {
-    if (!element || !element.isConnected)
-      return false;
-    if (element.closest("template"))
-      return false;
+    if (!element || !element.isConnected) return false;
+    if (element.closest("template")) return false;
     let style = window.getComputedStyle(element);
     return style.display !== "none" && style.visibility !== "hidden";
   }
   function getElementsForRoots(selector, roots = null) {
     var _a;
-    if (!roots)
-      return Array.from(document.querySelectorAll(selector));
+    if (!roots) return Array.from(document.querySelectorAll(selector));
     let elements = [];
     let seen = /* @__PURE__ */ new Set();
     for (let root of roots) {
-      if (!(root == null ? void 0 : root.isConnected) && root !== document)
-        continue;
+      if (!(root == null ? void 0 : root.isConnected) && root !== document) continue;
       if (root instanceof Element && root.matches(selector) && !seen.has(root)) {
         seen.add(root);
         elements.push(root);
       }
       (_a = root.querySelectorAll) == null ? void 0 : _a.call(root, selector).forEach((element) => {
-        if (seen.has(element))
-          return;
+        if (seen.has(element)) return;
         seen.add(element);
         elements.push(element);
       });
     }
     return elements;
   }
-  function getChannelContainers(roots = null) {
-    return getElementsForRoots(
-      "yt-flexible-actions-view-model.ytPageHeaderViewModelFlexibleActions, #owner",
-      roots
-    );
-  }
   function getTitleContainers(roots = null) {
     let elements = getElementsForRoots(titleContainerSelector, roots);
     let videoNodes = [];
     let seenCards = /* @__PURE__ */ new Set();
     for (let element of elements) {
-      if (!isElementVisible(element))
-        continue;
+      if (!isElementVisible(element)) continue;
       let cardRoot = getVideoCardRoot(element);
-      if (!cardRoot || seenCards.has(cardRoot))
-        continue;
+      if (!cardRoot || seenCards.has(cardRoot)) continue;
       let videoId = getVideoId(element);
-      if (!videoId)
-        continue;
-      element.taVideoId = videoId;
+      if (!videoId) continue;
       seenCards.add(cardRoot);
       videoNodes.push(element);
     }
@@ -914,40 +753,16 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
     return (_a = getVideoInfo(titleContainer)) == null ? void 0 : _a.videoId;
   }
   function getVideoInfo(titleContainer) {
+    return parseVideoHref(getNearestLink(titleContainer));
+  }
+  function getCardVideoInfo(element) {
     var _a;
-    if (!titleContainer)
-      return null;
-    let href = getNearestLink(titleContainer);
-    if (!href)
-      return null;
-    if (((_a = titleContainer.taVideoInfo) == null ? void 0 : _a.href) === href)
-      return titleContainer.taVideoInfo;
-    try {
-      let url = new URL(href, location.href);
-      let videoId;
-      if (url.pathname === "/watch") {
-        videoId = url.searchParams.get("v") || void 0;
-      } else if (url.pathname.startsWith("/shorts/")) {
-        videoId = url.pathname.split("/")[2] || void 0;
-      }
-      if (!videoId)
-        return null;
-      titleContainer.taVideoInfo = {
-        href,
-        isShorts: url.pathname.startsWith("/shorts/"),
-        videoId
-      };
-      titleContainer.taVideoId = videoId;
-      return titleContainer.taVideoInfo;
-    } catch {
-    }
-    return null;
+    let link = (_a = element.closest(videoCardRootSelector)) == null ? void 0 : _a.querySelector(videoLinkSelector);
+    return parseVideoHref(link == null ? void 0 : link.getAttribute("href"));
   }
   function getVideoCardRoot(titleContainer) {
-    if (!titleContainer)
-      return null;
-    if (titleContainer.taCardRoot)
-      return titleContainer.taCardRoot;
+    if (!titleContainer) return null;
+    if (titleContainer.taCardRoot) return titleContainer.taCardRoot;
     let cardRoot = titleContainer.closest(videoCardRootSelector);
     if (!cardRoot) {
       let parent = titleContainer.parentElement;
@@ -971,8 +786,7 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
   }
   function getShortsGridButtonContainer(element) {
     let cardRoot = element == null ? void 0 : element.closest(videoCardRootSelector);
-    if (!cardRoot)
-      return null;
+    if (!cardRoot) return null;
     return element.closest(".ytLockupViewModelHost") || element.closest('[class*="ytLockupViewModelHost"]') || cardRoot;
   }
   function getVideoButtonPlacement(titleContainer) {
@@ -987,10 +801,13 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
         };
       }
     }
+    let playlistPanelItem = titleContainer.closest("ytd-playlist-panel-video-renderer");
+    if (playlistPanelItem) {
+      return { container: playlistPanelItem, variant: "playlist-panel" };
+    }
     if (isShortsCardTitle(titleContainer)) {
       let container2 = getShortsGridButtonContainer(titleContainer);
-      if (!container2)
-        return null;
+      if (!container2) return null;
       return { container: container2, variant: "shorts-grid" };
     }
     let hoverActionsContainer = getThumbnailHoverActionsContainer(titleContainer);
@@ -1025,20 +842,17 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
       };
     }
     let container = getTitleOverlayContainer(titleContainer);
-    if (!container)
-      return null;
+    if (!container) return null;
     return { container, variant: "default" };
   }
   function getThumbnailHoverActionsContainer(titleContainer) {
     let cardRoot = getVideoCardRoot(titleContainer);
-    if (!cardRoot)
-      return null;
+    if (!cardRoot) return null;
     return cardRoot.querySelector("yt-thumbnail-hover-overlay-toggle-actions-view-model");
   }
   function isUpcomingVideoCard(titleContainer) {
     const cardRoot = getVideoCardRoot(titleContainer);
-    if (!cardRoot)
-      return false;
+    if (!cardRoot) return false;
     return Boolean(
       cardRoot.querySelector(
         "lockup-attachments-view-model yt-flexible-actions-view-model toggle-button-view-model"
@@ -1046,8 +860,7 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
     );
   }
   function getNearestLink(element) {
-    if (!element)
-      return null;
+    if (!element) return null;
     if (element.matches(videoLinkSelector)) {
       return element.getAttribute("href");
     }
@@ -1085,8 +898,7 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
   function getTitleOverlayContainer(titleContainer) {
     var _a;
     let titleWrapper = titleContainer == null ? void 0 : titleContainer.closest("#title-wrapper");
-    if (titleWrapper)
-      return titleWrapper;
+    if (titleWrapper) return titleWrapper;
     let element = titleContainer;
     for (let i = 0; i < 5 && element && element !== document; i++) {
       if (element.tagName === "H3") {
@@ -1095,13 +907,162 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
       element = element.parentNode;
     }
     let parent = titleContainer == null ? void 0 : titleContainer.parentElement;
-    if (parent && parent.tagName !== "A")
-      return parent;
+    if (parent && parent.tagName !== "A") return parent;
     parent = (_a = titleContainer == null ? void 0 : titleContainer.parentElement) == null ? void 0 : _a.parentElement;
-    if (parent && parent.tagName !== "A")
-      return parent;
+    if (parent && parent.tagName !== "A") return parent;
     return null;
   }
+
+  // src/content-script/thumbnail-buttons.js
+  function ensureThumbnailHoverOverlayButtons(roots = null) {
+    let overlays = getElementsForRoots("yt-thumbnail-hover-overlay-toggle-actions-view-model", roots);
+    for (let overlay of overlays) {
+      ensureThumbnailHoverOverlayButton(overlay);
+    }
+  }
+  function ensureShortsThumbnailFallbackButtons(roots = null) {
+    let thumbnails = getElementsForRoots("yt-thumbnail-view-model", roots);
+    for (let thumbnail of thumbnails) {
+      let info = getCardVideoInfo(thumbnail);
+      if (!(info == null ? void 0 : info.isShorts)) continue;
+      let { videoId } = info;
+      let container = getShortsGridButtonContainer(thumbnail) || thumbnail.parentElement || thumbnail;
+      let existingButton = [...container.querySelectorAll(".ta-button")].find(
+        (button2) => !button2.closest("yt-thumbnail-hover-overlay-toggle-actions-view-model")
+      );
+      if (existingButton) {
+        existingButton.classList.remove(
+          "ta-variant-default",
+          "ta-variant-lockup",
+          "ta-variant-lockup-menu-below",
+          "ta-variant-playlist-menu-below",
+          "ta-variant-thumbnail-hover-actions"
+        );
+        existingButton.classList.add("ta-variant-shorts-grid");
+        if (existingButton.dataset.id !== videoId) {
+          setButtonVideoId(existingButton, videoId);
+          refreshVideoButtonState(existingButton);
+        }
+        if (existingButton.parentElement !== container) {
+          container.appendChild(existingButton);
+        }
+        continue;
+      }
+      let lockupHost = thumbnail.closest(".ytLockupViewModelHost");
+      let hasCompactMenuPlacement = Boolean(
+        lockupHost == null ? void 0 : lockupHost.querySelector(
+          "yt-lockup-metadata-view-model.ytLockupMetadataViewModelCompact .ytLockupMetadataViewModelMenuButton"
+        )
+      );
+      if (hasCompactMenuPlacement) continue;
+      if (!container.style.position) {
+        container.style.position = "relative";
+      }
+      let button = createRoundedDownloadButton(videoId, {
+        asButton: true
+      });
+      button.classList.add("ta-variant-shorts-grid");
+      container.appendChild(button);
+    }
+  }
+  function buildShortsPreviewButton(videoId) {
+    let button = createRoundedDownloadButton(videoId, {
+      asButton: true,
+      deferStateRefresh: true
+    });
+    button.classList.add("ta-variant-shorts-grid", "ta-shorts-preview-button");
+    button.addEventListener(
+      "click",
+      () => {
+        syncShortsPreviewButtonVideoId(button);
+      },
+      true
+    );
+    return button;
+  }
+  function getShortsVideoPreviewId(preview) {
+    let link = preview == null ? void 0 : preview.querySelector('#media-container-link[href*="/shorts/"]');
+    return parseShortsVideoId(link == null ? void 0 : link.getAttribute("href"));
+  }
+  function syncShortsPreviewButtonVideoId(button) {
+    let videoId = getShortsVideoPreviewId(button.closest("ytd-video-preview"));
+    if (!videoId || button.dataset.id === videoId) return;
+    setButtonVideoId(button, videoId);
+  }
+  function ensureShortsVideoPreviewButtons(roots = null) {
+    let previews = getElementsForRoots("ytd-video-preview", roots);
+    for (let preview of previews) {
+      let videoId = getShortsVideoPreviewId(preview);
+      let existingButton = preview.querySelector(".ta-shorts-preview-button");
+      if (!videoId) {
+        existingButton == null ? void 0 : existingButton.remove();
+        continue;
+      }
+      let container = preview.querySelector("#video-preview-container") || preview.querySelector("#media-container") || preview;
+      if (!container.style.position) {
+        container.style.position = "relative";
+      }
+      if (existingButton) {
+        if (existingButton.dataset.id !== videoId) {
+          setButtonVideoId(existingButton, videoId);
+          refreshVideoButtonState(existingButton);
+        }
+        if (existingButton.parentElement !== container) {
+          container.appendChild(existingButton);
+        }
+        continue;
+      }
+      let button = buildShortsPreviewButton(videoId);
+      container.appendChild(button);
+      refreshVideoButtonState(button);
+    }
+  }
+  function ensureThumbnailHoverOverlayButton(overlay) {
+    if (!overlay) return false;
+    let info = getCardVideoInfo(overlay);
+    if (!info || info.isShorts) return false;
+    let { videoId } = info;
+    let existingButton = overlay.querySelector(".ta-button");
+    if (existingButton) {
+      if (existingButton.dataset.id !== videoId) {
+        setButtonVideoId(existingButton, videoId);
+        refreshVideoButtonState(existingButton);
+      }
+      return true;
+    }
+    let actionRow = document.createElement("div");
+    actionRow.className = "ytThumbnailHoverOverlayToggleActionsViewModelButton";
+    actionRow.style.zIndex = 2018;
+    actionRow.style.pointerEvents = "auto";
+    captureDownloadButtonPointerEvents(actionRow);
+    let taButton = createRoundedDownloadButton(videoId, { asButton: true });
+    actionRow.appendChild(taButton);
+    overlay.appendChild(actionRow);
+    return true;
+  }
+  function ensureThumbnailHoverOverlayButtonNear(element) {
+    if (!element) return;
+    let origin = element instanceof Element ? element : element.parentElement || element.parentNode || null;
+    if (!(origin instanceof Element)) return;
+    let cardRoot = origin.closest(videoCardRootSelector);
+    if (!cardRoot) return;
+    let tryInject = () => {
+      let overlay = cardRoot.querySelector("yt-thumbnail-hover-overlay-toggle-actions-view-model");
+      if (!overlay) return false;
+      return ensureThumbnailHoverOverlayButton(overlay);
+    };
+    if (tryInject()) return;
+    requestAnimationFrame(() => {
+      if (tryInject()) return;
+      requestAnimationFrame(() => {
+        tryInject();
+      });
+    });
+  }
+
+  // src/content-script/injection.js
+  var injectThrottleMs = 120;
+  var taElementSelector = ".ta-button, .ta-channel-button, .ta-shorts-button-wrapper";
   function prepareVideoButtonContainer(container, taButton) {
     if (taButton.classList.contains("ta-button-ghost-reveal")) {
       if (!container.style.position) {
@@ -1167,397 +1128,31 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
   function findExistingVideoButton(titleContainer, placement = null) {
     var _a, _b;
     let videoId = getVideoId(titleContainer);
-    if (!videoId)
-      return null;
+    if (!videoId) return null;
     let selector = `.ta-button[data-id="${CSS.escape(videoId)}"]`;
     return ((_a = placement == null ? void 0 : placement.container) == null ? void 0 : _a.querySelector(selector)) || ((_b = getVideoCardRoot(titleContainer)) == null ? void 0 : _b.querySelector(selector)) || null;
   }
-  function ensureThumbnailHoverOverlayButtons(roots = null) {
-    let overlays = getElementsForRoots("yt-thumbnail-hover-overlay-toggle-actions-view-model", roots);
-    for (let overlay of overlays) {
-      ensureThumbnailHoverOverlayButton(overlay);
-    }
-  }
-  function ensureShortsThumbnailFallbackButtons(roots = null) {
-    let thumbnails = getElementsForRoots("yt-thumbnail-view-model", roots);
-    for (let thumbnail of thumbnails) {
-      let videoId = getVideoIdForThumbnailViewModel(thumbnail);
-      if (!videoId)
-        continue;
-      if (!isShortsVideoHref(getVideoHrefForThumbnailViewModel(thumbnail)))
-        continue;
-      let container = getShortsGridButtonContainer(thumbnail) || thumbnail.parentElement || thumbnail;
-      let existingButton = [...container.querySelectorAll(".ta-button")].find(
-        (button2) => !button2.closest("yt-thumbnail-hover-overlay-toggle-actions-view-model")
-      );
-      if (existingButton) {
-        existingButton.classList.remove(
-          "ta-variant-default",
-          "ta-variant-lockup",
-          "ta-variant-lockup-menu-below",
-          "ta-variant-playlist-menu-below",
-          "ta-variant-thumbnail-hover-actions"
-        );
-        existingButton.classList.add("ta-variant-shorts-grid");
-        if (existingButton.dataset.id !== videoId) {
-          existingButton.setAttribute("data-id", videoId);
-          existingButton.title = `${t("download_video", "TA download video")}: ${videoId}`;
-          refreshVideoButtonState(existingButton);
-        }
-        if (existingButton.parentElement !== container) {
-          container.appendChild(existingButton);
-        }
-        continue;
-      }
-      let lockupHost = thumbnail.closest(".ytLockupViewModelHost");
-      let hasCompactMenuPlacement = Boolean(
-        lockupHost == null ? void 0 : lockupHost.querySelector(
-          "yt-lockup-metadata-view-model.ytLockupMetadataViewModelCompact .ytLockupMetadataViewModelMenuButton"
-        )
-      );
-      if (hasCompactMenuPlacement)
-        continue;
-      if (!container.style.position) {
-        container.style.position = "relative";
-      }
-      let button = createRoundedDownloadButton(videoId, {
-        title: `${t("download_video", "TA download video")}: ${videoId}`,
-        size: 32,
-        iconSize: 16,
-        asButton: true
-      });
-      button.classList.add("ta-variant-shorts-grid");
-      container.appendChild(button);
-    }
-  }
-  function getShortsVideoIdFromHref(href) {
-    if (!href)
-      return null;
-    try {
-      let url = new URL(href, location.href);
-      if (!url.pathname.startsWith("/shorts/"))
-        return null;
-      return url.pathname.split("/")[2] || null;
-    } catch {
-      return null;
-    }
-  }
-  function getVideoIdForHoverOverlay(overlay) {
-    let cardRoot = overlay.closest(videoCardRootSelector);
-    if (!cardRoot)
-      return null;
-    let link = cardRoot.querySelector(videoLinkSelector);
-    let href = link == null ? void 0 : link.getAttribute("href");
-    if (!href)
-      return null;
-    try {
-      let url = new URL(href, location.href);
-      if (url.pathname === "/watch") {
-        return url.searchParams.get("v");
-      }
-      if (url.pathname.startsWith("/shorts/")) {
-        return url.pathname.split("/")[2] || null;
-      }
-    } catch {
-      return null;
-    }
-    return null;
-  }
-  function getVideoIdForThumbnailViewModel(thumbnail) {
-    let href = getVideoHrefForThumbnailViewModel(thumbnail);
-    if (!href)
-      return null;
-    try {
-      let url = new URL(href, location.href);
-      if (url.pathname === "/watch") {
-        return url.searchParams.get("v");
-      }
-      if (url.pathname.startsWith("/shorts/")) {
-        return url.pathname.split("/")[2] || null;
-      }
-    } catch {
-      return null;
-    }
-    return null;
-  }
-  function getVideoHrefForThumbnailViewModel(thumbnail) {
-    let cardRoot = thumbnail.closest(videoCardRootSelector);
-    if (!cardRoot)
-      return null;
-    let link = cardRoot.querySelector(videoLinkSelector);
-    return (link == null ? void 0 : link.getAttribute("href")) || null;
-  }
-  function isShortsVideoHref(href) {
-    if (!href)
-      return false;
-    try {
-      return new URL(href, location.href).pathname.startsWith("/shorts/");
-    } catch {
-      return false;
-    }
-  }
-  function buildHoverOverlayVideoButton(videoId) {
-    return createRoundedDownloadButton(videoId, {
-      title: `${t("download_video", "TA download video")}: ${videoId}`,
-      size: 32,
-      iconSize: 16,
-      asButton: true
-    });
-  }
-  function buildShortsPreviewButton(videoId) {
-    let button = createRoundedDownloadButton(videoId, {
-      title: `${t("download_video", "TA download video")}: ${videoId}`,
-      size: 32,
-      iconSize: 16,
-      asButton: true,
-      deferStateRefresh: true
-    });
-    button.classList.add("ta-variant-shorts-grid", "ta-shorts-preview-button");
-    button.addEventListener(
-      "click",
-      () => {
-        syncShortsPreviewButtonVideoId(button);
-      },
-      true
-    );
-    return button;
-  }
-  function getShortsVideoPreviewId(preview) {
-    let link = preview == null ? void 0 : preview.querySelector('#media-container-link[href*="/shorts/"]');
-    return getShortsVideoIdFromHref(link == null ? void 0 : link.getAttribute("href"));
-  }
-  function syncShortsPreviewButtonVideoId(button) {
-    let videoId = getShortsVideoPreviewId(button.closest("ytd-video-preview"));
-    if (!videoId || button.dataset.id === videoId)
-      return;
-    button.setAttribute("data-id", videoId);
-    button.title = `${t("download_video", "TA download video")}: ${videoId}`;
-    button.isChecked = false;
-    delete button.dataset.openUrl;
-    delete button.dataset.taState;
-  }
-  function ensureShortsVideoPreviewButtons(roots = null) {
-    let previews = getElementsForRoots("ytd-video-preview", roots);
-    for (let preview of previews) {
-      let videoId = getShortsVideoPreviewId(preview);
-      let existingButton = preview.querySelector(".ta-shorts-preview-button");
-      if (!videoId) {
-        existingButton == null ? void 0 : existingButton.remove();
-        continue;
-      }
-      let container = preview.querySelector("#video-preview-container") || preview.querySelector("#media-container") || preview;
-      if (!container.style.position) {
-        container.style.position = "relative";
-      }
-      if (existingButton) {
-        if (existingButton.dataset.id !== videoId) {
-          existingButton.setAttribute("data-id", videoId);
-          existingButton.title = `${t("download_video", "TA download video")}: ${videoId}`;
-          existingButton.isChecked = false;
-          delete existingButton.dataset.openUrl;
-          delete existingButton.dataset.taState;
-          refreshVideoButtonState(existingButton);
-        }
-        if (existingButton.parentElement !== container) {
-          container.appendChild(existingButton);
-        }
-        continue;
-      }
-      let button = buildShortsPreviewButton(videoId);
-      container.appendChild(button);
-      refreshVideoButtonState(button);
-    }
-  }
-  function ensureThumbnailHoverOverlayButton(overlay) {
-    var _a;
-    if (!overlay)
-      return false;
-    let cardRoot = overlay.closest(videoCardRootSelector);
-    let href = (_a = cardRoot == null ? void 0 : cardRoot.querySelector(videoLinkSelector)) == null ? void 0 : _a.getAttribute("href");
-    if (isShortsVideoHref(href))
-      return false;
-    let videoId = getVideoIdForHoverOverlay(overlay);
-    if (!videoId)
-      return false;
-    let existingButton = overlay.querySelector(".ta-button");
-    if (existingButton) {
-      if (existingButton.dataset.id !== videoId) {
-        existingButton.setAttribute("data-id", videoId);
-        existingButton.title = `${t("download_video", "TA download video")}: ${videoId}`;
-        refreshVideoButtonState(existingButton);
-      }
-      return true;
-    }
-    let actionRow = document.createElement("div");
-    actionRow.className = "ytThumbnailHoverOverlayToggleActionsViewModelButton";
-    actionRow.style.zIndex = 2018;
-    actionRow.style.pointerEvents = "auto";
-    ["pointerdown", "mousedown", "mouseup", "touchstart", "touchend"].forEach((eventName) => {
-      actionRow.addEventListener(
-        eventName,
-        (e) => {
-          var _a2;
-          e.preventDefault();
-          e.stopPropagation();
-          (_a2 = e.stopImmediatePropagation) == null ? void 0 : _a2.call(e);
-        },
-        true
-      );
-    });
-    let taButton = buildHoverOverlayVideoButton(videoId);
-    actionRow.appendChild(taButton);
-    overlay.appendChild(actionRow);
-    return true;
-  }
-  function ensureThumbnailHoverOverlayButtonNear(element) {
-    if (!element)
-      return;
-    let origin = element instanceof Element ? element : element.parentElement || element.parentNode || null;
-    if (!(origin instanceof Element))
-      return;
-    let cardRoot = origin.closest(videoCardRootSelector);
-    if (!cardRoot)
-      return;
-    let tryInject = () => {
-      let overlay = cardRoot.querySelector("yt-thumbnail-hover-overlay-toggle-actions-view-model");
-      if (!overlay)
-        return false;
-      return ensureThumbnailHoverOverlayButton(overlay);
-    };
-    if (tryInject())
-      return;
-    requestAnimationFrame(() => {
-      if (tryInject())
-        return;
-      requestAnimationFrame(() => {
-        tryInject();
-      });
-    });
-  }
-  function adjustOwner(channelContainer) {
-    return channelContainer.querySelector(".ytFlexibleActionsViewModelActionRow") || channelContainer.querySelector("#buttons") || channelContainer;
-  }
-  function getChannelHandle(channelContainer) {
-    function findHandleString(container) {
-      let result = null;
-      function recursiveTraversal(element) {
-        for (let child of element.children) {
-          if (child.tagName === "A" && child.hasAttribute("href")) {
-            const href = child.getAttribute("href");
-            const match = href.match(/\/@[^/]+/);
-            if (match) {
-              result = match[0].substring(1);
-              return;
-            }
-          }
-          if (child.children.length === 0 && child.textContent.trim().startsWith("@")) {
-            result = child.textContent.trim();
-            return;
-          }
-          recursiveTraversal(child);
-          if (result)
-            return;
-        }
-      }
-      recursiveTraversal(container);
-      return result;
-    }
-    let channelHandle = findHandleString(channelContainer.parentElement);
-    return channelHandle;
-  }
-  function buildShortsButton() {
-    let videoId = window.location.pathname.split("/")[2];
-    if (!videoId)
-      return null;
-    let wrapper = document.createElement("div");
-    wrapper.classList.add("ta-shorts-button-wrapper");
-    let btn = document.createElement("button");
-    btn.setAttribute("data-id", videoId);
-    btn.setAttribute("data-type", "video");
-    btn.title = `${t("download_video", "TA download video")}: ${videoId}`;
-    btn.classList.add("ta-shorts-button", "ta-hover-action");
-    let iconSpan = document.createElement("span");
-    iconSpan.innerHTML = downloadIcon;
-    iconSpan.classList.add("ta-shorts-button-icon");
-    btn.appendChild(iconSpan);
-    btn.addEventListener("click", (e) => {
-      e.preventDefault();
-      sendDownload(btn);
-      e.stopPropagation();
-    });
-    captureDownloadButtonPointerEvents(btn);
-    let label = document.createElement("div");
-    label.innerText = "TA";
-    label.style.setProperty("color", "white", "important");
-    label.style.fontSize = "12px";
-    label.style.fontWeight = "500";
-    wrapper.appendChild(btn);
-    wrapper.appendChild(label);
-    return { wrapper, btn };
-  }
-  function getShortsContainer() {
-    if (!window.location.pathname.startsWith("/shorts/"))
-      return null;
-    return document.querySelector("reel-action-bar-view-model");
-  }
-  function ensureTALinks(options = {}) {
-    let { roots = null } = options;
-    ensureThumbnailHoverOverlayButtons(roots);
-    ensureShortsThumbnailFallbackButtons(roots);
-    ensureShortsVideoPreviewButtons(roots);
-    let shortsContainer = getShortsContainer();
-    if (!roots && shortsContainer) {
-      if (shortsContainer.hasTA && !shortsContainer.querySelector(".ta-shorts-button")) {
-        shortsContainer.hasTA = false;
-      }
-      if (!shortsContainer.hasTA) {
-        let result = buildShortsButton();
-        if (result) {
-          let { wrapper, btn } = result;
-          shortsContainer.insertBefore(wrapper, shortsContainer.firstElementChild);
-          shortsContainer.hasTA = true;
-          refreshVideoButtonState(btn);
-        }
-      }
-    }
-    let channelContainerNodes = getChannelContainers(roots);
-    for (let channelContainer of channelContainerNodes) {
-      channelContainer = adjustOwner(channelContainer);
-      if (channelContainer.hasTA && !channelContainer.querySelector(".ta-channel-button")) {
-        channelContainer.hasTA = false;
-      }
-      if (channelContainer.hasTA)
-        continue;
-      let channelButton = buildChannelButton(getChannelHandle(channelContainer));
-      channelContainer.appendChild(channelButton);
-      channelContainer.hasTA = true;
-    }
+  function ensureTitleButtons(roots = null) {
     let titleContainerNodes = getTitleContainers(roots);
     for (let titleContainer of titleContainerNodes) {
       let placement = getVideoButtonPlacement(titleContainer);
-      if (!placement)
-        continue;
+      if (!placement) continue;
       let videoId = getVideoId(titleContainer);
-      if (!videoId)
-        continue;
-      if (isUpcomingVideoCard(titleContainer))
-        continue;
+      if (!videoId) continue;
+      if (isUpcomingVideoCard(titleContainer)) continue;
       let existingInTarget = placement.container.querySelector(".ta-button");
       if (existingInTarget && existingInTarget.dataset.id !== videoId) {
         existingInTarget.remove();
         existingInTarget = null;
       }
       let existingButton = findExistingVideoButton(titleContainer, placement);
-      if (existingInTarget)
-        continue;
-      if (existingButton && existingButton.parentElement === placement.container)
-        continue;
+      if (existingInTarget) continue;
+      if (existingButton && existingButton.parentElement === placement.container) continue;
       if (existingButton && existingButton.parentElement) {
         existingButton.remove();
       }
       let videoButton = buildVideoButton(videoId, titleContainer, placement.variant);
-      if (videoButton == null)
-        continue;
+      if (videoButton == null) continue;
       prepareVideoButtonContainer(placement.container, videoButton);
       if (placement.insertBefore) {
         placement.container.insertBefore(videoButton, placement.insertBefore);
@@ -1566,56 +1161,50 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
       }
     }
   }
+  function ensureTALinks(roots = null) {
+    ensureThumbnailHoverOverlayButtons(roots);
+    ensureShortsThumbnailFallbackButtons(roots);
+    ensureShortsVideoPreviewButtons(roots);
+    ensureShortsPlayerButton();
+    ensureChannelButtons();
+    ensureTitleButtons(roots);
+  }
   var pendingFullInjection = false;
   var pendingInjectionRoots = /* @__PURE__ */ new Set();
   function getInjectionRoot(element) {
-    if (!(element instanceof Element))
-      return null;
-    if (element.classList.contains("ta-button"))
-      return null;
-    if (element.classList.contains("ta-channel-button"))
-      return null;
-    if (element.classList.contains("ta-shorts-button-wrapper"))
-      return null;
+    if (!(element instanceof Element)) return null;
+    if (element.closest(taElementSelector)) return null;
     let videoPreview = element.closest("ytd-video-preview");
-    if (videoPreview)
-      return videoPreview;
-    if (element.matches(videoCardRootSelector))
-      return element;
+    if (videoPreview) return videoPreview;
+    if (element.matches(videoCardRootSelector)) return element;
     let cardRoot = element.closest(videoCardRootSelector);
-    if (cardRoot)
-      return cardRoot;
+    if (cardRoot) return cardRoot;
     return element;
   }
   function getMutationInjectionRoots(mutations) {
+    var _a, _b;
     let roots = /* @__PURE__ */ new Set();
     for (let mutation of mutations) {
       if (mutation.type === "attributes") {
         let root = getInjectionRoot(mutation.target);
-        if (root)
-          roots.add(root);
+        if (root) roots.add(root);
         continue;
       }
-      if (mutation.type !== "childList" || mutation.addedNodes.length === 0)
-        continue;
+      if (mutation.type !== "childList" || mutation.addedNodes.length === 0) continue;
       for (let node of mutation.addedNodes) {
-        let root = getInjectionRoot(node);
-        if (root)
-          roots.add(root);
+        let isHeaderText = !(node instanceof Element) && ((_b = (_a = mutation.target).closest) == null ? void 0 : _b.call(_a, channelHeaderSelector));
+        let root = getInjectionRoot(isHeaderText ? mutation.target : node);
+        if (root) roots.add(root);
       }
     }
     return Array.from(roots);
   }
   function flushScheduledTAInjection() {
-    let roots = null;
-    if (!pendingFullInjection) {
-      roots = Array.from(pendingInjectionRoots).filter((root) => root.isConnected);
-      if (roots.length === 0)
-        return;
-    }
+    let roots = pendingFullInjection ? null : Array.from(pendingInjectionRoots).filter((root) => root.isConnected);
     pendingFullInjection = false;
     pendingInjectionRoots.clear();
-    ensureTALinks({ roots });
+    if ((roots == null ? void 0 : roots.length) === 0) return;
+    ensureTALinks(roots);
   }
   var ensureTALinksThrottled = throttled(flushScheduledTAInjection, injectThrottleMs);
   function scheduleTAInjection(roots = null) {
@@ -1624,44 +1213,312 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
       pendingInjectionRoots.clear();
     } else if (!pendingFullInjection) {
       for (let root of roots) {
-        if (root == null ? void 0 : root.isConnected)
-          pendingInjectionRoots.add(root);
+        if (root == null ? void 0 : root.isConnected) pendingInjectionRoots.add(root);
       }
     }
     ensureTALinksThrottled();
   }
   function cleanButtons() {
-    console.log("trigger clean buttons");
-    document.querySelectorAll(".ta-button").forEach((button) => {
-      if (button.parentElement)
-        button.parentElement.hasTA = false;
-      button.remove();
-    });
-    document.querySelectorAll(".ta-channel-button").forEach((button) => {
-      if (button.parentElement)
-        button.parentElement.hasTA = false;
-      button.remove();
-    });
-    document.querySelectorAll(".ta-shorts-button-wrapper").forEach((button) => {
-      if (button.parentElement)
-        button.parentElement.hasTA = false;
+    document.querySelectorAll(taElementSelector).forEach((button) => {
+      if (button.parentElement) button.parentElement.hasTA = false;
       button.remove();
     });
   }
+
+  // src/content-script/watch-progress.js
+  var watchAutoQueueRatioThreshold = 0.2;
+  var watchAutoQueueMinSeconds = 60;
+  var watchAutoQueueMaxSeconds = 600;
+  var watchAutoQueueShortRatioThreshold = 0.8;
+  var watchAutoQueueMaxDeltaSeconds = 2;
+  var watchAutoQueueRetryCooldownMs = 3e4;
+  var watchAutoQueueEnabled = false;
+  var watchProgressState = null;
+  function setWatchAutoQueueEnabled(value) {
+    watchAutoQueueEnabled = value;
+  }
+  async function loadWatchAutoQueuePreference() {
+    var _a;
+    try {
+      let stored = await browserApi.storage.local.get("watchAutoQueue");
+      watchAutoQueueEnabled = ((_a = stored == null ? void 0 : stored.watchAutoQueue) == null ? void 0 : _a.checked) === true;
+    } catch (error) {
+      console.error("failed to load watch auto queue preference", error);
+    }
+  }
+  function resetWatchProgressState(videoId = null) {
+    watchProgressState = {
+      videoId,
+      watchedSeconds: 0,
+      queued: false,
+      queueAttemptInFlight: false,
+      lastQueueAttemptAt: 0,
+      lastCurrentTime: null,
+      lastTickAt: null,
+      lastLoggedBucket: -1
+    };
+  }
+  function getWatchAutoQueueTargetSeconds(duration) {
+    if (duration <= watchAutoQueueMinSeconds) {
+      return duration * watchAutoQueueShortRatioThreshold;
+    }
+    return Math.min(
+      Math.max(duration * watchAutoQueueRatioThreshold, watchAutoQueueMinSeconds),
+      watchAutoQueueMaxSeconds
+    );
+  }
+  function logWatchProgress(message, metadata = {}) {
+    console.log("[TA auto queue]", message, metadata);
+  }
+  async function maybeAutoQueueVideo(videoId, state, reason) {
+    if (!videoId || !state || state.queueAttemptInFlight) return false;
+    if (Date.now() - state.lastQueueAttemptAt < watchAutoQueueRetryCooldownMs) return false;
+    state.queueAttemptInFlight = true;
+    state.lastQueueAttemptAt = Date.now();
+    logWatchProgress("queue attempt starting", { videoId, reason });
+    try {
+      let existingVideoUrl = await sendMessage({ type: "videoExists", videoId });
+      if (existingVideoUrl !== false) {
+        logWatchProgress("queue skipped because video already exists in TA", { videoId, reason });
+        state.queued = true;
+        return true;
+      }
+      await sendMessage({ type: "download", url: videoId });
+      logWatchProgress("queue request sent successfully", { videoId, reason });
+      state.queued = true;
+      return true;
+    } catch (error) {
+      console.error("[TA auto queue] queue request failed", { videoId, reason, error });
+    } finally {
+      if ((state == null ? void 0 : state.videoId) === videoId) {
+        state.queueAttemptInFlight = false;
+      }
+    }
+    return false;
+  }
+  async function maybeAutoQueueWatchedVideo(videoId) {
+    return maybeAutoQueueVideo(videoId, watchProgressState, "watched");
+  }
+  function trackWatchProgress() {
+    if (!watchAutoQueueEnabled) return;
+    let videoId = getCurrentPlaybackVideoId();
+    if (!videoId) {
+      resetWatchProgressState();
+      return;
+    }
+    if (!watchProgressState || watchProgressState.videoId !== videoId) {
+      resetWatchProgressState(videoId);
+      logWatchProgress("tracking started", { videoId, pathname: window.location.pathname });
+    }
+    let player = getPlaybackPlayer();
+    if (!player || !Number.isFinite(player.duration) || player.duration <= 0 || isAdShowing()) {
+      if (!player) {
+        logWatchProgress("waiting for player element", { videoId });
+      }
+      watchProgressState.lastCurrentTime = null;
+      watchProgressState.lastTickAt = Date.now();
+      return;
+    }
+    const now = Date.now();
+    const currentTime = player.currentTime;
+    const duration = player.duration;
+    const lastCurrentTime = watchProgressState.lastCurrentTime;
+    const lastTickAt = watchProgressState.lastTickAt;
+    if (!player.paused && lastCurrentTime != null && lastTickAt != null) {
+      let deltaSeconds = currentTime - lastCurrentTime;
+      let elapsedSeconds = (now - lastTickAt) / 1e3;
+      if (deltaSeconds > 0 && deltaSeconds <= watchAutoQueueMaxDeltaSeconds && deltaSeconds <= elapsedSeconds + 0.5) {
+        watchProgressState.watchedSeconds += deltaSeconds;
+      }
+    }
+    watchProgressState.lastCurrentTime = currentTime;
+    watchProgressState.lastTickAt = now;
+    if (watchProgressState.queued) return;
+    let targetSeconds = getWatchAutoQueueTargetSeconds(duration);
+    let progressBucket = Math.floor(watchProgressState.watchedSeconds / 15);
+    if (progressBucket > watchProgressState.lastLoggedBucket) {
+      watchProgressState.lastLoggedBucket = progressBucket;
+      logWatchProgress("progress update", {
+        videoId,
+        watchedSeconds: Math.round(watchProgressState.watchedSeconds),
+        targetSeconds: Math.round(targetSeconds),
+        duration: Math.round(duration)
+      });
+    }
+    if (watchProgressState.watchedSeconds >= targetSeconds) {
+      logWatchProgress("watch threshold reached", {
+        videoId,
+        watchedSeconds: Math.round(watchProgressState.watchedSeconds),
+        targetSeconds: Math.round(targetSeconds)
+      });
+      maybeAutoQueueWatchedVideo(videoId);
+    }
+  }
+
+  // src/content-script/like-tracker.js
+  var notVideoLikeSelector = "dislike-button-view-model, ytd-comments, ytd-comment-view-model, ytd-comment-engagement-bar";
+  var likeAutoQueueEnabled = false;
+  var likeQueueState = null;
+  function setLikeAutoQueueEnabled(value) {
+    likeAutoQueueEnabled = value;
+  }
+  async function loadLikeAutoQueuePreference() {
+    var _a;
+    try {
+      let stored = await browserApi.storage.local.get("likeAutoQueue");
+      likeAutoQueueEnabled = ((_a = stored == null ? void 0 : stored.likeAutoQueue) == null ? void 0 : _a.checked) === true;
+    } catch (error) {
+      console.error("failed to load like auto queue preference", error);
+    }
+  }
+  function resetLikeQueueState(videoId = null) {
+    likeQueueState = {
+      videoId,
+      queued: false,
+      queueAttemptInFlight: false,
+      lastQueueAttemptAt: 0,
+      lastLiked: false
+    };
+  }
+  function getLikeButtons() {
+    return [
+      ...document.querySelectorAll(
+        [
+          "like-button-view-model button[aria-pressed]",
+          "segmented-like-dislike-button-view-model button[aria-pressed]",
+          "ytd-toggle-button-renderer button[aria-pressed]",
+          "toggle-button-view-model button[aria-pressed]",
+          "like-button-view-model button",
+          "segmented-like-dislike-button-view-model button"
+        ].join(", ")
+      )
+    ];
+  }
+  function isLikeButton(button) {
+    var _a;
+    if (!button) return false;
+    if (button.closest(notVideoLikeSelector)) return false;
+    let label = [
+      button.getAttribute("aria-label"),
+      button.getAttribute("title"),
+      button.textContent,
+      (_a = button.closest("[aria-label]")) == null ? void 0 : _a.getAttribute("aria-label")
+    ].filter(Boolean).join(" ").toLowerCase();
+    if (/dislike|mag ich nicht|gefällt mir nicht/.test(label)) return false;
+    return label.includes("like") || label.includes("mag ich") || label.includes("gef\xE4llt");
+  }
+  function getCurrentLikeButton() {
+    var _a;
+    let playbackContainer = getCurrentPlaybackContainer();
+    if (playbackContainer) {
+      let buttonInPlaybackContainer = [...playbackContainer.querySelectorAll("button")].find(
+        (button) => isLikeButton(button)
+      );
+      if (buttonInPlaybackContainer) return buttonInPlaybackContainer;
+    }
+    let videoId = getCurrentPlaybackVideoId();
+    if (window.location.pathname.startsWith("/shorts/") && videoId) {
+      let matchingShortsContainer = [...document.querySelectorAll("ytd-reel-video-renderer")].find(
+        (container) => {
+          let link = container.querySelector(shortsLinkSelector);
+          return parseShortsVideoId(link == null ? void 0 : link.getAttribute("href")) === videoId;
+        }
+      );
+      let buttonInMatchingShortsContainer = [
+        ...(matchingShortsContainer == null ? void 0 : matchingShortsContainer.querySelectorAll("button")) || []
+      ].find((button) => isLikeButton(button));
+      if (buttonInMatchingShortsContainer) return buttonInMatchingShortsContainer;
+    }
+    let visibleLikeButtons = getLikeButtons().filter((button) => isLikeButton(button)).map((button) => ({ button, area: getElementViewportIntersectionArea(button) })).filter((item) => item.area > 0).sort((left, right) => right.area - left.area);
+    return ((_a = visibleLikeButtons[0]) == null ? void 0 : _a.button) || null;
+  }
+  function isVideoLiked(button) {
+    return (button == null ? void 0 : button.getAttribute("aria-pressed")) === "true";
+  }
+  function trackLikedVideoState() {
+    if (!likeAutoQueueEnabled) return;
+    let videoId = getCurrentPlaybackVideoId();
+    if (!videoId) {
+      resetLikeQueueState();
+      return;
+    }
+    if (!likeQueueState || likeQueueState.videoId !== videoId) {
+      resetLikeQueueState(videoId);
+      logWatchProgress("like tracking started", { videoId, pathname: window.location.pathname });
+    }
+    let likeButton = getCurrentLikeButton();
+    if (!likeButton) {
+      logWatchProgress("waiting for like button", { videoId });
+      return;
+    }
+    let liked = isVideoLiked(likeButton);
+    if (liked && !likeQueueState.lastLiked && !likeQueueState.queued) {
+      logWatchProgress("like detected", { videoId });
+      maybeAutoQueueVideo(videoId, likeQueueState, "liked");
+    }
+    likeQueueState.lastLiked = liked;
+  }
+
+  // src/content-script/playback.js
+  var playbackEvents = [
+    "timeupdate",
+    "play",
+    "playing",
+    "pause",
+    "loadedmetadata",
+    "durationchange",
+    "seeking",
+    "seeked"
+  ];
+  var activePlayer = null;
+  function handlePlaybackEvent() {
+    trackWatchProgress();
+    trackLikedVideoState();
+  }
+  function detachPlaybackListeners() {
+    playbackEvents.forEach((name) => activePlayer == null ? void 0 : activePlayer.removeEventListener(name, handlePlaybackEvent));
+    activePlayer = null;
+  }
+  function attachPlaybackListeners() {
+    if (!watchAutoQueueEnabled && !likeAutoQueueEnabled) {
+      detachPlaybackListeners();
+      return;
+    }
+    let player = getPlaybackPlayer();
+    if (player === activePlayer) return;
+    detachPlaybackListeners();
+    activePlayer = player;
+    playbackEvents.forEach((name) => activePlayer == null ? void 0 : activePlayer.addEventListener(name, handlePlaybackEvent));
+  }
+
+  // src/content-script/index.js
+  var trackerRefreshThrottleMs = 250;
+  var watchAutoQueuePollMs = 1e3;
   var oldHref = document.location.href;
   var navigationRefreshTimer = null;
   var handleLikeButtonClick = throttled(() => {
     window.setTimeout(trackLikedVideoState, 50);
     window.setTimeout(trackLikedVideoState, 250);
   }, 200);
-  function handleHoverOverlayPointer(event) {
-    ensureThumbnailHoverOverlayButtonNear(event.target);
+  var refreshTrackers = throttled(() => {
+    attachPlaybackListeners();
+    trackLikedVideoState();
+  }, trackerRefreshThrottleMs);
+  var previewCheckPending = false;
+  function schedulePreviewCheck() {
+    if (previewCheckPending) return;
+    previewCheckPending = true;
     requestAnimationFrame(() => {
       ensureShortsVideoPreviewButtons();
       requestAnimationFrame(() => {
+        previewCheckPending = false;
         ensureShortsVideoPreviewButtons();
       });
     });
+  }
+  function handleHoverOverlayPointer(event) {
+    ensureThumbnailHoverOverlayButtonNear(event.target);
+    schedulePreviewCheck();
   }
   var observer = new MutationObserver((list) => {
     const currentHref = document.location.href;
@@ -1671,8 +1528,7 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
     let injectionRoots = getMutationInjectionRoots(list);
     if (injectionRoots.length > 0) {
       scheduleTAInjection(injectionRoots);
-      attachWatchProgressListeners();
-      trackLikedVideoState();
+      refreshTrackers();
     }
   });
   observer.observe(document.body, {
@@ -1701,43 +1557,8 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
     resetWatchProgressState(getCurrentPlaybackVideoId());
     resetLikeQueueState(getCurrentPlaybackVideoId());
     scheduleTAInjection();
-    attachWatchProgressListeners();
+    attachPlaybackListeners();
     trackLikedVideoState();
-  }
-  var watchProgressPlayer = null;
-  function handlePlaybackEvent() {
-    trackWatchProgress();
-    trackLikedVideoState();
-  }
-  function detachWatchProgressListeners() {
-    if (!watchProgressPlayer)
-      return;
-    watchProgressPlayer.removeEventListener("timeupdate", handlePlaybackEvent);
-    watchProgressPlayer.removeEventListener("play", handlePlaybackEvent);
-    watchProgressPlayer.removeEventListener("playing", handlePlaybackEvent);
-    watchProgressPlayer.removeEventListener("pause", handlePlaybackEvent);
-    watchProgressPlayer.removeEventListener("loadedmetadata", handlePlaybackEvent);
-    watchProgressPlayer.removeEventListener("durationchange", handlePlaybackEvent);
-    watchProgressPlayer.removeEventListener("seeking", handlePlaybackEvent);
-    watchProgressPlayer.removeEventListener("seeked", handlePlaybackEvent);
-    watchProgressPlayer = null;
-  }
-  function attachWatchProgressListeners() {
-    let player = getPlaybackPlayer();
-    if (player === watchProgressPlayer)
-      return;
-    detachWatchProgressListeners();
-    if (!player)
-      return;
-    watchProgressPlayer = player;
-    player.addEventListener("timeupdate", handlePlaybackEvent);
-    player.addEventListener("play", handlePlaybackEvent);
-    player.addEventListener("playing", handlePlaybackEvent);
-    player.addEventListener("pause", handlePlaybackEvent);
-    player.addEventListener("loadedmetadata", handlePlaybackEvent);
-    player.addEventListener("durationchange", handlePlaybackEvent);
-    player.addEventListener("seeking", handlePlaybackEvent);
-    player.addEventListener("seeked", handlePlaybackEvent);
   }
   window.addEventListener("popstate", () => {
     scheduleNavigationRefresh();
@@ -1755,8 +1576,7 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
     (event) => {
       var _a, _b;
       let button = (_b = (_a = event.target) == null ? void 0 : _a.closest) == null ? void 0 : _b.call(_a, "button");
-      if (!button || !isLikeButton(button))
-        return;
+      if (!button || !isLikeButton(button)) return;
       handleLikeButtonClick();
     },
     true
@@ -1764,16 +1584,13 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
   document.addEventListener("pointerenter", handleHoverOverlayPointer, true);
   browserApi.storage.onChanged.addListener((changes, areaName) => {
     var _a, _b;
-    if (areaName !== "local")
-      return;
+    if (areaName !== "local") return;
     if (changes.watchAutoQueue) {
       const newVal = ((_a = changes.watchAutoQueue.newValue) == null ? void 0 : _a.checked) === true;
       setWatchAutoQueueEnabled(newVal);
       if (!newVal) {
         resetWatchProgressState(getCurrentPlaybackVideoId());
-        detachWatchProgressListeners();
       } else {
-        attachWatchProgressListeners();
         trackWatchProgress();
       }
     }
@@ -1786,12 +1603,13 @@ viewBox="0 0 500 500" style="enable-background:new 0 0 500 500;" xml:space="pres
         trackLikedVideoState();
       }
     }
+    attachPlaybackListeners();
   });
   Promise.all([loadWatchAutoQueuePreference(), loadLikeAutoQueuePreference()]).then(() => {
     resetWatchProgressState(getCurrentPlaybackVideoId());
     resetLikeQueueState(getCurrentPlaybackVideoId());
     scheduleTAInjection();
-    attachWatchProgressListeners();
+    attachPlaybackListeners();
     window.setInterval(trackWatchProgress, watchAutoQueuePollMs);
     window.setInterval(trackLikedVideoState, watchAutoQueuePollMs);
   });

@@ -93,6 +93,13 @@
   z-index: 2018;
 }
 
+.ta-variant-playlist-panel {
+  position: absolute;
+  top: 38px;
+  right: 44px; /* keep the menu button accessible */
+  z-index: 2018;
+}
+
 .ta-variant-default {
   position: absolute;
   top: 0;

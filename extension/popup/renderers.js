@@ -47,7 +47,7 @@ export function createRenderers({
     ) {
       link.href = new URL(
         `video/${encodeURIComponent(item.youtube_id)}`,
-        taUrlLink.getAttribute('href')
+        taUrlLink.getAttribute('href'),
       ).href;
     } else {
       link.href = '#';
